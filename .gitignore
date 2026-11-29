@@ -1,0 +1,15 @@
+# 个人文档，不入库
+*.pdf
+
+# 构建产物（用各插件目录里的 build.ps1 生成）
+*.xpi
+
+# OpenCode 本地状态（skills 教程本身保留上传）
+.opencode/*
+!.opencode/skills/
+.opencode/skills/*
+!.opencode/skills/zotero-plugin/
+
+# 系统杂项
+Thumbs.db
+Desktop.ini

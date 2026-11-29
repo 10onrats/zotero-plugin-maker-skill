@@ -1,0 +1,15 @@
+{
+	"manifest_version": 2,
+	"name": "注释与笔记查看器",
+	"version": "1.0.0",
+	"description": "在条目面板右侧添加「注释」与「笔记」两个区块，点击文献即可查看其 PDF 注释与子笔记全文。",
+	"author": "zotero-plugin-maker",
+	"applications": {
+		"zotero": {
+			"id": "annotations-notes-viewer@zotero-plugin-maker",
+			"update_url": "https://example.com/annotations-notes-viewer/update.json",
+			"strict_min_version": "10.0",
+			"strict_max_version": "10.*"
+		}
+	}
+}

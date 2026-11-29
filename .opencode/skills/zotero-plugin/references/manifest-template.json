@@ -1,0 +1,15 @@
+{
+	"manifest_version": 2,
+	"name": "插件中文名",
+	"version": "1.0.0",
+	"description": "一句话中文描述",
+	"author": "作者名",
+	"applications": {
+		"zotero": {
+			"id": "插件名@作者域",
+			"update_url": "https://example.com/插件名/update.json",
+			"strict_min_version": "10.0",
+			"strict_max_version": "10.*"
+		}
+	}
+}
