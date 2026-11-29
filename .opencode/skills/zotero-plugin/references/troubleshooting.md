@@ -3,8 +3,8 @@
 > 行号来自解包后的平台源码。解包命令（`-C dest` 写在成员名之前）：
 >
 > ```
-> tar -xf D:\zotero\omni.ja -C <解包目录>          # 平台层：modules/
-> tar -xf D:\zotero\app\omni.ja -C <解包目录>      # 应用层：chrome/content/zotero/
+> tar -xf "<Zotero安装目录>\omni.ja" -C <解包目录>          # 平台层：modules/
+> tar -xf "<Zotero安装目录>\app\omni.ja" -C <解包目录>      # 应用层：chrome/content/zotero/
 > ```
 
 ## 0. 铁律：弹窗文案不可信

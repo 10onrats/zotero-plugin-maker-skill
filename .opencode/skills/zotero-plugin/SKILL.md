@@ -3,7 +3,7 @@ name: Zotero 插件制作
 description: 从零制作、打包、安装、调试、发布 Zotero 10 插件的完整教程（manifest 三要素、bootstrap.js 条目面板 registerSection、渲染去重、Notifier 刷新、build.ps1 零依赖打包、xpi 安装失败/"不兼容"弹窗排查链路、update.json 发布）。在本工作区新建或修改 Zotero 插件、遇到 xpi 装不上、或需要条目面板/通知等 API 时使用。
 ---
 
-# Zotero 10 插件制作完整教程（D:\zotero_plugin_maker）
+# Zotero 10 插件制作完整教程
 
 完整可运行的参考实现：`annotations-notes-viewer/`（条目面板右侧「注释」「笔记」两个独立区块 + 独立 sidenav 按钮，已实证安装进 Zotero 10）。做任何新插件都按本文脉络走，细节 API 与模板在 `references/`。
 
@@ -20,7 +20,7 @@ description: 从零制作、打包、安装、调试、发布 Zotero 10 插件�
 
 ## 0. 硬性约束（本项目约定，任何插件都要遵守）
 
-- 每个插件一个子文件夹 `D:\zotero_plugin_maker\<插件名>\`，构建产物 xpi 输出在插件文件夹内。
+- 在你的插件工作区根目录（下文记作 `<工作区>`，任意位置皆可）下，每个插件一个子文件夹 `<工作区>\<插件名>\`，构建产物 xpi 输出在插件文件夹内。
 - **安装任何软件或第三方库前必须先询问用户。** 构建只用纯 PowerShell + .NET（零依赖）。
 - 面板文案固定中文，不随 Zotero 界面语言变化（实现技巧见 §4）。
 - 固定交互只用 Zotero 内置方式：双击 sidenav 按钮固定区块、右键菜单。**不写长按手势代码**。
@@ -30,7 +30,7 @@ description: 从零制作、打包、安装、调试、发布 Zotero 10 插件�
 最小可安装结构（只含前四个文件即可安装；icons/ 区块图标建议保留）：
 
 ```
-D:\zotero_plugin_maker\<插件名>\
+<工作区>\<插件名>\
 ├── manifest.json        ← 必需，UTF-8 无 BOM
 ├── bootstrap.js         ← 必需，插件入口
 ├── build.ps1            ← 从 references/build.ps1 原样复制（带 BOM，勿改编码）
@@ -171,7 +171,7 @@ mytool-sidenav-main =
 `references/build.ps1` 原样复制到插件文件夹即可，无需修改——它按**脚本所在目录名**命名 xpi。运行（执行策略默认会拦）：
 
 ```
-powershell -NoProfile -ExecutionPolicy Bypass -File "D:\zotero_plugin_maker\<插件名>\build.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "<工作区>\<插件名>\build.ps1"
 ```
 
 要点（已实证）：
@@ -185,7 +185,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "D:\zotero_plugin_maker\<插
 ## 6. 装前自检（每次构建后）
 
 ```powershell
-$xpi = "D:\zotero_plugin_maker\<插件名>\<插件名>.xpi"
+$xpi = "<工作区>\<插件名>\<插件名>.xpi"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $z = [System.IO.Compression.ZipFile]::OpenRead($xpi)
 "entries: " + $z.Entries.Count + "  first: " + $z.Entries[0].FullName   # first 必须 manifest.json
