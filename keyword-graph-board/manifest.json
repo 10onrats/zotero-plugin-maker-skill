@@ -1,0 +1,15 @@
+{
+	"manifest_version": 2,
+	"name": "关键词知识图谱",
+	"version": "1.0.6",
+	"description": "右键合集生成关键词知识图谱：关键词与文献的力导向关系看板，支持桥文献高亮、只看桥过滤与双击定位。",
+	"author": "10onrats",
+	"applications": {
+		"zotero": {
+			"id": "keyword-graph-board@example.com",
+			"update_url": "https://example.com/keyword-graph-board/update.json",
+			"strict_min_version": "10.0",
+			"strict_max_version": "10.*"
+		}
+	}
+}

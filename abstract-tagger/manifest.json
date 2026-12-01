@@ -1,0 +1,15 @@
+{
+	"manifest_version": 2,
+	"name": "Insert tags",
+	"version": "0.6.4",
+	"description": "根据文献摘要自动提炼标签并批量写入，支持大模型 API 与本地规则双引擎，可作用于选中条目或整个分类；无摘要时自动读取 PDF 前几页提取摘要，摘要缺关键词节时回退提取 PDF 作者关键词",
+	"author": "zotero-plugin-maker",
+	"applications": {
+		"zotero": {
+			"id": "abstract-tagger@zotero-plugin-maker",
+			"update_url": "https://example.com/abstract-tagger/update.json",
+			"strict_min_version": "10.0",
+			"strict_max_version": "10.*"
+		}
+	}
+}

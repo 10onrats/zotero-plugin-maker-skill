@@ -61,7 +61,7 @@
 2. 错误控制台：Ctrl+Shift+J。
 3. 对照法：与已装成功插件的 manifest 逐字段对比（profile `extensions\` 下的 xpi 样本）。
 
-## 5. 运行时问题（分支 C）：装上了但区块不出现
+## 5. 运行时问题（分支 C）：装上了但区块/菜单不出现
 
 | 症状 | 死因 | 修法 |
 |---|---|---|
@@ -71,8 +71,23 @@
 | 切条目内容不刷新 | 没接 Notifier（渲染按 `[tabID, item.id]` 去重）| 见 itempane-api.md §3，Notifier 回调里调 `refresh()` |
 | 内容偶尔串台（A 条目内容显示在 B）| 异步渲染竞态 | onAsyncRender 每个 await 后 `isCurrentRender` 校验 |
 | 报某 API 不是函数 | 版本差异 | 用解包源码核对该 API 是否存在于 Zotero 10 |
+| 右键菜单不出现（形态二）| `Zotero.MenuManager` 不存在 / 注册早于 initializationPromise / 注册抛异常 | 日志搜 `registerMenu:` 行；startup 必须先 `await Zotero.initializationPromise` |
+| 菜单项 label 是英文/键名（形态二）| 只在注册参数写 label，没在 onShowing 写死 | onShowing 里 `context.menuElem.setAttribute("label", 中文)`，见 board-api.md §2 |
+| 看板打开 0.8 秒自动关（形态二）| watcher 直接读 `collectionTreeRow` 属性（恒 undefined）| 遍历 `getCollectionTreeRows()` 找 rowID，见 board-api.md §4 |
+| 看板根本没盖上来（形态二）| 挂载点没找到 / overlay 没插对容器 | 日志搜 `早退——`；经典结构用 `document.getElementById("zotero-items-pane-container")`，新结构必须走 `libraryView.getElement()` |
+| 提示层挡住图、点不了（形态二）| 用了 `hidden` 属性做显隐（被 CSS display 覆盖失效）| `style.display = "flex"/"none"`，见 board-api.md §9 |
 
-## 6. 源码对照速查表
+## 6. 覆盖安装（迭代升级）失败 / 不生效
+
+已装插件每轮迭代走 SKILL.md §11 的覆盖循环，此阶段的问题与首次安装无关：
+
+| 症状 | 死因 | 修法 |
+|---|---|---|
+| Copy-Item 报"另一个程序正在使用此文件" | Zotero 运行时经 jar: 资源持有已装 xpi 的文件句柄（实测）| 先 `Stop-Process -Name zotero -Force`，再覆盖 |
+| 覆盖成功但行为还是旧的 | manifest version 没升 / xpi 没覆盖到位 | 每轮改代码必升版本号；比对 profile xpi 与产物 xpi 的大小和时间戳 |
+| 启动后插件整个消失、菜单区块全无 | bootstrap.js 语法错误，插件加载即死 | 用 `-ZoteroDebugText -ZoteroDebug` 启动，日志搜 `SyntaxError`；无 node/python 时启动日志就是语法检查器 |
+
+## 7. 源码对照速查表
 
 | 文件 | 关键内容 | 行号 |
 |---|---|---|

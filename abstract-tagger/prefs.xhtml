@@ -1,0 +1,102 @@
+<vbox id="agtag-prefs" xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+      xmlns:html="http://www.w3.org/1999/xhtml">
+	<label>
+		<html:h1>Insert tags</html:h1>
+	</label>
+
+	<groupbox>
+		<label>
+			<html:h2>打标签引擎</html:h2>
+		</label>
+		<radiogroup id="agtag-engine" orient="horizontal">
+			<radio value="llm" label="大模型（API）" />
+			<radio value="dict" label="本地词典" />
+			<radio value="freq" label="词频统计" />
+		</radiogroup>
+		<html:div class="description">右键菜单可临时指定本次使用的引擎；此处为默认引擎。本地词典无有效规则时自动回退到词频统计。</html:div>
+	</groupbox>
+
+	<groupbox>
+		<label>
+			<html:h2>规则</html:h2>
+		</label>
+		<checkbox id="agtag-auto-enabled" label="新增文献时自动打标签（约 8 秒合并后按默认引擎写入，不弹确认）" />
+		<checkbox id="agtag-keywords-first" label="摘要含作者关键词（Keywords / 关键词）时优先采用，不足再由引擎补充" />
+		<html:div class="description">自动打标签跟随上方默认引擎：默认引擎为大模型时需要已配置 API Key，缺 Key 或接口失败只记入诊断文件，不会打断操作。</html:div>
+	</groupbox>
+
+	<groupbox>
+		<label>
+			<html:h2>大模型（OpenAI 兼容接口）</html:h2>
+		</label>
+		<hbox align="center">
+			<label value="接口地址" style="width: 10em" />
+			<html:input type="text" id="agtag-llm-baseurl" flex="1" style="min-width: 22em"
+			            placeholder="https://api.deepseek.com/v1" />
+		</hbox>
+		<hbox align="center">
+			<label value="API Key" style="width: 10em" />
+			<html:input type="password" id="agtag-llm-apikey" flex="1" style="min-width: 22em"
+			            placeholder="sk-..." />
+		</hbox>
+		<hbox align="center">
+			<label value="模型名称" style="width: 10em" />
+			<html:input type="text" id="agtag-llm-model" flex="1" style="min-width: 22em"
+			            placeholder="deepseek-chat" />
+		</hbox>
+		<hbox align="center">
+			<label value="每条最多标签数" style="width: 10em" />
+			<html:input type="number" id="agtag-llm-maxtags" min="1" max="20" step="1" style="width: 5em" />
+		</hbox>
+		<html:div class="description">兼容任意 OpenAI 格式接口（DeepSeek、通义、Kimi、本地 Ollama 等）。修改后点击空白处即保存。</html:div>
+	</groupbox>
+
+	<groupbox>
+		<label>
+			<html:h2>本地词典规则</html:h2>
+		</label>
+		<html:div class="description">JSON 数组。在标题+摘要中做大小写不敏感的子串匹配，命中任一关键词即写入对应标签；规则顺序即优先级。</html:div>
+		<html:textarea id="agtag-rules" rows="9" flex="1" spellcheck="false" wrap="off"
+		           placeholder='[{"tag": "深度学习", "keywords": ["深度学习", "CNN"]}, {"tag": "知识图谱", "keywords": ["知识图谱", "knowledge graph"]}]'
+		           style="font-family: monospace; min-height: 9em"></html:textarea>
+		<hbox align="center">
+			<button id="agtag-rules-validate" label="校验规则" />
+			<html:div id="agtag-rules-status" style="margin-left: 8px"></html:div>
+		</hbox>
+		<hbox align="center">
+			<label value="本地引擎每条最多标签数" style="width: 16em" />
+			<html:input type="number" id="agtag-local-maxtags" min="1" max="20" step="1" style="width: 5em" />
+		</hbox>
+	</groupbox>
+
+	<groupbox>
+		<label>
+			<html:h2>写入策略</html:h2>
+		</label>
+		<hbox align="center">
+			<label value="已有标签数达到" />
+			<html:input type="number" id="agtag-skip-threshold" min="0" max="50" step="1" style="width: 4.5em" />
+			<label value="个时跳过该条目（0 = 不跳过，默认）" />
+		</hbox>
+		<html:div class="description">只统计人工标签：Zotero 自动添加的 /unread、/read 等内部标签和自动标签不计入。默认 0，即从不因已有标签而跳过。</html:div>
+		<hbox align="center">
+			<label value="摘要短于" />
+			<html:input type="number" id="agtag-min-abstract-len" min="0" max="10000" step="1" style="width: 5em" />
+			<label value="个字符时跳过（0 = 不限）" />
+		</hbox>
+		<checkbox id="agtag-always-confirm" label="批量写入前显示确认框" />
+	</groupbox>
+
+	<groupbox>
+		<label>
+			<html:h2>PDF 摘要回退</html:h2>
+		</label>
+		<checkbox id="agtag-pdf-fallback" label="条目没有摘要（或摘要无关键词节）时，读取 PDF 附件前几页提取摘要/关键词" />
+		<hbox align="center">
+			<label value="最多读取" />
+			<html:input type="number" id="agtag-pdf-pages" min="1" max="30" step="1" style="width: 4.5em" />
+			<label value="页" />
+		</hbox>
+		<html:div class="description">提取出的摘要仅用于本次打标签，不会写入条目的摘要字段。批量处理含大量 PDF 时会逐条读取，耗时相应增加。</html:div>
+	</groupbox>
+</vbox>
