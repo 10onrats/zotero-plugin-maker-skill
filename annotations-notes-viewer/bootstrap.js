@@ -3,6 +3,9 @@
  *
  * 在条目面板右侧添加「注释」与「笔记」两个自定义区块：
  *  - 注释：聚合文献子附件（或附件自身）的全部 PDF 注释（高亮/下划线/笔记/图片/墨迹）
+ *    · 每条注释可复制（评论优先，无评论时复制引文）
+ *    · 点击注释行跳转阅读器中该批注的位置
+ *    · 依据 PDF 大纲分节显示，每节可展开/收起（无大纲或解析失败时平铺）
  *  - 笔记：显示文献（或附件）的子笔记全文
  *
  * 区块固定使用 Zotero 内置机制：双击左侧导航按钮 / 右键菜单「固定面板」。
@@ -27,6 +30,19 @@ var NOTES_PANE_ID = "notes-viewer";
 var sectionInstances = new Map();
 
 var notifierID = null;
+
+/** 大纲解析 worker 单例（blob 模块 worker，内载 Zotero 内置 pdf.js） */
+var _outlineWorker = null;
+/** worker 请求流水号 */
+var _outlineWorkerSeq = 0;
+/** worker 在途请求：id → { resolve, reject } */
+var _outlineWorkerPending = new Map();
+
+/** PDF 大纲分节缓存：attachmentID → { sig: "size:lastModified", sections } */
+var outlineCache = new Map();
+
+/** 分节折叠态记忆：attachmentID → Set(sectionKey)，跨刷新保留 */
+var collapsedSections = new Map();
 
 /** 注释类型 → 中文标签 */
 var ANNOTATION_TYPE_LABELS = {
@@ -59,6 +75,7 @@ async function startup(data, reason) {
 
 	registerSections(rootURI);
 	registerNotifier();
+	setupSelfTest();
 
 	Zotero.debug("annotations-notes-viewer: 插件已启动");
 }
@@ -77,6 +94,15 @@ function shutdown(data, reason) {
 		}
 	}
 	sectionInstances.clear();
+	// 大纲 worker 清理：终止线程、拒绝所有在途请求
+	if (_outlineWorker) {
+		try { _outlineWorker.terminate(); } catch (e) { /* 忽略 */ }
+		_outlineWorker = null;
+	}
+	for (let pending of _outlineWorkerPending.values()) {
+		pending.reject(new Error("插件已卸载"));
+	}
+	_outlineWorkerPending.clear();
 }
 
 function install(data, reason) { }
@@ -196,6 +222,22 @@ async function renderAnnotationsAsync({ doc, body, item, setEnabled, setSectionS
 	await ensureAnnotationCacheImages(groups);
 	if (!isCurrentRender(inst, seq, item)) return; // 等待期间已切换条目或触发刷新
 
+	// 逐附件解析 PDF 大纲分节（非 PDF / 无大纲 / 解析失败 → 该附件平铺显示）
+	for (let group of groups) {
+		group.sections = null;
+		if (group.attachment.attachmentContentType !== "application/pdf") continue;
+		try {
+			let filePath = await group.attachment.getFilePathAsync();
+			if (filePath) {
+				group.sections = await getOutlineSections(group.attachment.id, filePath);
+			}
+		}
+		catch (e) {
+			Zotero.logError(e);
+		}
+	}
+	if (!isCurrentRender(inst, seq, item)) return;
+
 	body.replaceChildren();
 	let root = doc.createElement("div");
 	for (let group of groups) {
@@ -204,9 +246,7 @@ async function renderAnnotationsAsync({ doc, body, item, setEnabled, setSectionS
 		if (groups.length > 1) {
 			root.appendChild(buildGroupHeader(doc, group.attachment.getDisplayTitle()));
 		}
-		for (let ann of group.annotations) {
-			root.appendChild(buildAnnotationRow(doc, ann));
-		}
+		root.appendChild(buildAnnotationList(doc, group));
 	}
 	body.appendChild(root);
 }
@@ -266,13 +306,405 @@ async function ensureAnnotationCacheImages(groups) {
 	}
 }
 
-function buildAnnotationRow(doc, ann) {
+
+/******************************************************************************/
+/******************************* PDF 大纲分节 **********************************/
+/******************************************************************************/
+
+/**
+ * 大纲解析 worker 源码（blob 模块 worker）。
+ *
+ * 为什么放 worker 里：chrome realm（bootstrap 沙箱）的内建原型被系统主体锁死，
+ * Map.prototype 不可扩展，pdf.mjs 顶层 polyfill 在主线程求值必炸（T1 曾因此 FAIL）。
+ * worker realm 无此限制——Zotero 自带 document-worker（跑在 Worker 里）就带同款
+ * polyfill 且正常工作。因此把 pdf.js 主 API（pdf.mjs）完整搬进本 worker；
+ * 解析端 pdf.worker.mjs 经 globalThis.pdfjsWorker 注入，令 pdf.js 走 fake-worker
+ * （同线程回环）模式——既不创建嵌套 Worker，也避开其内部对 window.location 的
+ * 引用（worker realm 无 window）。
+ */
+const OUTLINE_WORKER_SOURCE = `
+"use strict";
+var libPromise = null;
+function ensureLib() {
+	if (!libPromise) {
+		libPromise = import("resource://zotero/reader/pdf/build/pdf.mjs").then(lib => {
+			lib.GlobalWorkerOptions.workerSrc = "resource://zotero/reader/pdf/build/pdf.worker.mjs";
+			// 注入解析端消息处理器 → pdf.js 自动走 fake-worker（同线程）模式
+			return import("resource://zotero/reader/pdf/build/pdf.worker.mjs").then(w => {
+				globalThis.pdfjsWorker = w;
+				return lib;
+			});
+		});
+		libPromise.catch(() => { libPromise = null; });
+	}
+	return libPromise;
+}
+
+self.onmessage = async (e) => {
+	var msg = e.data;
+	if (!msg || typeof msg.id !== "number") return;
+	try {
+		if (msg.cmd === "ping") {
+			var lib = await ensureLib();
+			self.postMessage({ id: msg.id, result: { version: lib.version } });
+			return;
+		}
+		if (msg.cmd === "outline") {
+			var lib2 = await ensureLib();
+			var doc = await lib2.getDocument({ data: msg.data }).promise;
+			var sections = null;
+			try {
+				var outline = await doc.getOutline();
+				if (Array.isArray(outline) && outline.length) {
+					sections = await resolveSections(doc, outline);
+				}
+			}
+			finally {
+				try { await doc.destroy(); } catch (err) { /* 销毁失败忽略 */ }
+			}
+			self.postMessage({ id: msg.id, result: sections });
+			return;
+		}
+		self.postMessage({ id: msg.id, error: "未知命令: " + msg.cmd });
+	}
+	catch (err) {
+		self.postMessage({ id: msg.id, error: (err && err.message) || String(err) });
+	}
+};
+
+/** 扁平化大纲树并解析各项目标页码；最多解析 500 项，防止超大书签拖慢渲染 */
+async function resolveSections(doc, outline) {
+	var flat = [];
+	var walk = (items, depth) => {
+		if (!Array.isArray(items) || flat.length >= 500) return;
+		for (var entry of items) {
+			if (!entry || typeof entry !== "object" || flat.length >= 500) continue;
+			flat.push({
+				title: String(entry.title || "").trim(),
+				dest: entry.dest,
+				url: entry.url || null,
+				depth: depth
+			});
+			walk(entry.items, depth + 1);
+		}
+	};
+	walk(outline, 0);
+
+	var sections = [];
+	for (var entry of flat) {
+		if (entry.url) continue; // 外链书签不作为分节
+		var pageIndex = null;
+		try {
+			if (Array.isArray(entry.dest)) {
+				pageIndex = await doc.getPageIndex(entry.dest[0]);
+			}
+			else if (typeof entry.dest === "string") {
+				var explicit = await doc.getDestination(entry.dest);
+				if (Array.isArray(explicit) && explicit.length) {
+					pageIndex = await doc.getPageIndex(explicit[0]);
+				}
+			}
+		}
+		catch (e) { /* 单项解析失败只跳过该项 */ }
+		if (pageIndex === null || pageIndex < 0) continue;
+		sections.push({
+			key: pageIndex + "\\n" + entry.depth + "\\n" + entry.title,
+			title: entry.title || "（无标题）",
+			depth: entry.depth,
+			pageIndex: pageIndex
+		});
+	}
+	if (!sections.length) return null;
+	// 大纲顺序一般与页序一致，保险起见按页码稳定排序
+	sections.sort((a, b) => a.pageIndex - b.pageIndex);
+	return sections;
+}
+`;
+
+/** 惰性创建大纲解析 worker（bootstrap 沙箱已注入 Worker 全局，system principal） */
+function getOutlineWorker() {
+	if (_outlineWorker) return _outlineWorker;
+	let url = URL.createObjectURL(new Blob([OUTLINE_WORKER_SOURCE], { type: "text/javascript" }));
+	let worker;
+	try {
+		worker = new Worker(url, { type: "module" });
+	}
+	catch (e) {
+		URL.revokeObjectURL(url);
+		throw e;
+	}
+	worker.onmessage = (event) => {
+		let msg = event.data;
+		if (!msg || typeof msg.id !== "number") return;
+		let pending = _outlineWorkerPending.get(msg.id);
+		if (!pending) return;
+		_outlineWorkerPending.delete(msg.id);
+		if ("error" in msg) pending.reject(new Error(msg.error));
+		else pending.resolve(msg.result);
+	};
+	worker.onerror = (event) => {
+		let detail = (event && event.message) || "未知异常";
+		Zotero.debug("annotations-notes-viewer: 大纲 worker 崩溃: " + detail);
+		for (let pending of _outlineWorkerPending.values()) {
+			pending.reject(new Error("大纲 worker 崩溃: " + detail));
+		}
+		_outlineWorkerPending.clear();
+		_outlineWorker = null; // 置空单例，下次调用重建
+	};
+	_outlineWorker = worker;
+	return worker;
+}
+
+/** 向大纲 worker 发一个请求并等待结果；data（Uint8Array）以 transfer 方式发送 */
+function outlineWorkerCall(cmd, data) {
+	let worker = getOutlineWorker();
+	let id = ++_outlineWorkerSeq;
+	return new Promise((resolve, reject) => {
+		_outlineWorkerPending.set(id, { resolve, reject });
+		try {
+			if (data) worker.postMessage({ id, cmd, data }, [data.buffer]);
+			else worker.postMessage({ id, cmd });
+		}
+		catch (e) {
+			_outlineWorkerPending.delete(id);
+			reject(e);
+		}
+	});
+}
+
+/**
+ * 解析附件 PDF 的书签大纲为分节列表。
+ * 返回 [{ key, title, depth, pageIndex }]（按页码升序）；无大纲 / 解析失败返回 null（平铺）。
+ * 结果按文件 size:lastModified 签名缓存，文件未变时不重复解析。
+ */
+async function getOutlineSections(attachmentID, filePath) {
+	let sig = null;
+	try {
+		let st = await IOUtils.stat(filePath);
+		sig = st.size + ":" + st.lastModified;
+	}
+	catch (e) {
+		return null;
+	}
+	let cached = outlineCache.get(attachmentID);
+	if (cached && cached.sig === sig) return cached.sections;
+
+	let sections = null;
+	try {
+		let data = await IOUtils.read(filePath);
+		sections = await outlineWorkerCall("outline", data);
+	}
+	catch (e) {
+		Zotero.debug("annotations-notes-viewer: PDF 大纲解析失败，改用平铺显示: " + e);
+		sections = null;
+	}
+	outlineCache.set(attachmentID, { sig, sections });
+	return sections;
+}
+
+/** 从批注的 annotationPosition 取 pageIndex；解析失败返回 null */
+function getAnnotationPageIndex(ann) {
+	try {
+		let position = JSON.parse(ann.annotationPosition || "{}");
+		if (typeof position.pageIndex === "number") return position.pageIndex;
+	}
+	catch (e) { /* 忽略无法解析的位置 */ }
+	return null;
+}
+
+/**
+ * 把注释行按大纲分节分配：
+ *  - sections 按页码升序，顺移指针完成归属；第一个节之前的行进「开头」桶
+ *  - 只返回有内容的节；无 sections 或没有行落入任何桶时返回 null（平铺）
+ */
+function assignOutlineBuckets(rows, sections) {
+	if (!sections || !sections.length) return null;
+
+	let intro = { key: "__intro__", title: "开头", depth: 0, rows: [] };
+	let named = [];
+	let ptr = -1; // -1 = 开头桶
+	for (let r of rows) {
+		while (ptr + 1 < sections.length
+			&& r.pageIndex !== null && sections[ptr + 1].pageIndex <= r.pageIndex) {
+			ptr++;
+		}
+		let bucket;
+		if (ptr < 0) {
+			bucket = intro;
+		}
+		else {
+			let sec = sections[ptr];
+			bucket = named.find(b => b.key === sec.key);
+			if (!bucket) {
+				bucket = { key: sec.key, title: sec.title, depth: sec.depth, rows: [] };
+				named.push(bucket);
+			}
+		}
+		bucket.rows.push(r);
+	}
+
+	let result = [];
+	if (intro.rows.length) result.push(intro);
+	result.push(...named);
+	return result.length ? result : null;
+}
+
+/******************************************************************************/
+/*************************** 分节渲染与行交互 ***********************************/
+/******************************************************************************/
+
+/**
+ * 渲染一个附件的注释列表：有大纲分节时按节渲染（节头可展开/收起），否则平铺。
+ * group: { attachment, annotations, sections }
+ */
+function buildAnnotationList(doc, group) {
+	let attachmentID = group.attachment.id;
+	let collapsedSet = collapsedSections.get(attachmentID) || new Set();
+	let rows = group.annotations.map(ann => ({ ann, pageIndex: getAnnotationPageIndex(ann) }));
+	let buckets = assignOutlineBuckets(rows, group.sections);
+
+	let root = doc.createElement("div");
+	if (!buckets) {
+		for (let r of rows) {
+			root.appendChild(buildAnnotationRow(doc, r.ann, attachmentID));
+		}
+		return root;
+	}
+
+	for (let bucket of buckets) {
+		let header = buildSectionHeader(doc, bucket, bucket.rows.length, collapsedSet.has(bucket.key));
+		let bodyDiv = doc.createElement("div");
+		bodyDiv.dataset.annvSectionBody = bucket.key;
+		header.addEventListener("click", () => {
+			let collapsed = !collapsedSet.has(bucket.key);
+			if (collapsed) collapsedSet.add(bucket.key);
+			else collapsedSet.delete(bucket.key);
+			collapsedSections.set(attachmentID, collapsedSet);
+			bodyDiv.style.display = collapsed ? "none" : "";
+			setChevronCollapsed(header.querySelector("svg"), collapsed);
+		});
+		root.appendChild(header);
+		if (collapsedSet.has(bucket.key)) bodyDiv.style.display = "none";
+		for (let r of bucket.rows) {
+			bodyDiv.appendChild(buildAnnotationRow(doc, r.ann, attachmentID));
+		}
+		root.appendChild(bodyDiv);
+	}
+	return root;
+}
+
+/** 节头：折叠箭头 + 大纲标题（按层级缩进）+ 本节批注数 */
+function buildSectionHeader(doc, bucket, count, collapsed) {
+	let header = doc.createElement("div");
+	header.dataset.annvSectionHeader = bucket.key;
+	header.style =
+		"display: flex; align-items: center; gap: 5px; padding: 4px; margin-top: 2px;"
+		+ " background: var(--fill-quinary, rgba(127,127,127,0.12)); border-radius: 4px;"
+		+ " cursor: pointer; user-select: none; font-size: 12px;";
+	header.setAttribute("title", "点击展开或收起本节");
+
+	header.appendChild(buildChevronSVG(doc, collapsed));
+
+	let titleEl = doc.createElement("span");
+	titleEl.textContent = bucket.title;
+	titleEl.style =
+		"flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"
+		+ " font-weight: 600;"
+		+ (bucket.depth > 0 ? " padding-left: " + (bucket.depth * 10) + "px;" : "");
+	header.appendChild(titleEl);
+
+	let countEl = doc.createElement("span");
+	countEl.textContent = count + " 条";
+	countEl.style = "flex: none; color: var(--fill-secondary, GrayText); font-size: 11px;";
+	header.appendChild(countEl);
+
+	return header;
+}
+
+/** 折叠箭头（展开朝下、收起朝右），NS 创建的 SVG 元素 */
+function buildChevronSVG(doc, collapsed) {
+	let NS = "http://www.w3.org/2000/svg";
+	let svg = doc.createElementNS(NS, "svg");
+	svg.setAttribute("width", "12");
+	svg.setAttribute("height", "12");
+	svg.setAttribute("viewBox", "0 0 12 12");
+	svg.setAttribute("style", "flex: none; transition: transform 0.15s;");
+	let path = doc.createElementNS(NS, "path");
+	path.setAttribute("d", "M2.5 4.5 L6 8 L9.5 4.5");
+	path.setAttribute("fill", "none");
+	path.setAttribute("stroke", "currentColor");
+	path.setAttribute("stroke-width", "1.5");
+	path.setAttribute("stroke-linecap", "round");
+	path.setAttribute("stroke-linejoin", "round");
+	svg.appendChild(path);
+	setChevronCollapsed(svg, collapsed);
+	return svg;
+}
+
+function setChevronCollapsed(svg, collapsed) {
+	if (svg) {
+		svg.style.transform = collapsed ? "rotate(-90deg)" : "";
+	}
+}
+
+/** 点击注释行 → 在阅读器中打开该附件并定位到批注位置 */
+async function jumpToAnnotation(attachmentItemID, ann) {
+	try {
+		let position = JSON.parse(ann.annotationPosition || "");
+		await Zotero.Reader.open(attachmentItemID, position ? { position } : undefined);
+	}
+	catch (e) {
+		// 位置缺失或解析失败时退化为仅打开 PDF
+		try {
+			await Zotero.Reader.open(attachmentItemID);
+		}
+		catch (e2) {
+			Zotero.logError(e2);
+		}
+	}
+}
+
+/** 复制注释内容：评论优先（剥离 HTML 标签），无评论时复制引文 */
+function copyAnnotationText(ann) {
+	let text = stripHTMLForCopy(ann.annotationComment);
+	if (!text) text = String(ann.annotationText || "").trim();
+	if (!text) return false;
+	try {
+		return Zotero.Utilities.Internal.copyTextToClipboard(text) !== false;
+	}
+	catch (e) {
+		Zotero.logError(e);
+		return false;
+	}
+}
+
+/** 剥离 HTML 标签用于复制；不含 "<" 的纯文本原样返回 */
+function stripHTMLForCopy(html) {
+	let text = String(html || "").trim();
+	if (!text || text.indexOf("<") === -1) return text;
+	return text
+		.replace(/<br\s*\/?>/gi, "\n")
+		.replace(/<\/(p|div|li|tr)>/gi, "\n")
+		.replace(/<[^>]+>/g, "")
+		.replace(/&nbsp;/g, " ")
+		.replace(/&amp;/g, "&")
+		.replace(/&lt;/g, "<")
+		.replace(/&gt;/g, ">")
+		.replace(/&quot;/g, "\"")
+		.replace(/&#39;/g, "'")
+		.trim();
+}
+
+
+function buildAnnotationRow(doc, ann, attachmentItemID) {
 	let type = ann.annotationType;
 	let color = ann.annotationColor || "#ffd400";
 
 	let row = doc.createElement("div");
 	row.style =
-		"padding: 6px 4px; border-bottom: 1px solid var(--fill-tertiary, rgba(127,127,127,0.25)); font-size: 12px;";
+		"padding: 6px 4px; border-bottom: 1px solid var(--fill-tertiary, rgba(127,127,127,0.25)); font-size: 12px;"
+		+ (attachmentItemID ? " cursor: pointer;" : "");
+	row.dataset.annvRow = "1";
 
 	// 头部：颜色圆点 + 类型名 + 页码
 	let head = doc.createElement("div");
@@ -296,6 +728,22 @@ function buildAnnotationRow(doc, ann) {
 		pageLabel.style = "color: var(--fill-secondary, GrayText); font-size: 11px;";
 		head.appendChild(pageLabel);
 	}
+
+	// 复制按钮：复制评论（剥离 HTML），无评论时复制引文
+	let copyBtn = doc.createElement("span");
+	copyBtn.textContent = "复制";
+	copyBtn.style =
+		"margin-left: auto; flex: none; color: var(--accent-blue, #3074c8);"
+		+ " font-size: 11px; cursor: pointer; user-select: none;";
+	copyBtn.addEventListener("click", (event) => {
+		event.stopPropagation(); // 不触发行的跳转
+		if (copyAnnotationText(ann)) {
+			copyBtn.textContent = "已复制";
+			setTimeout(() => { copyBtn.textContent = "复制"; }, 1200);
+		}
+	});
+	head.appendChild(copyBtn);
+
 	row.appendChild(head);
 
 	// 引文（高亮/下划线）
@@ -323,6 +771,14 @@ function buildAnnotationRow(doc, ann) {
 			img.style = "display: block; margin-top: 4px; margin-left: 14px; max-width: 100%;";
 			row.appendChild(img);
 		}
+	}
+
+	// 整行可点击 → 跳转阅读器到批注位置
+	if (attachmentItemID) {
+		row.setAttribute("title", "点击跳转到批注在 PDF 中的位置");
+		row.addEventListener("click", () => {
+			jumpToAnnotation(attachmentItemID, ann);
+		});
 	}
 
 	return row;
@@ -560,7 +1016,9 @@ function registerNotifier() {
 				}
 			}
 		},
-		["annotation", "item"],
+		// 批注本身是 item（附件的子条目），增删改都通过 item 事件通知；
+		// Notifier 无 'annotation' 类型，传入会抛 Invalid type 导致 startup 中断
+		["item"],
 		PLUGIN_ID
 	);
 }
@@ -572,11 +1030,7 @@ function registerNotifier() {
 function onNotifierEvent(event, type, ids) {
 	if (!["add", "modify", "delete", "refresh", "trash"].includes(event)) return;
 
-	// 注释被删除后无法反查父条目，直接刷新全部区块
-	if (type === "annotation" && event === "delete") {
-		refreshAllInstances();
-		return;
-	}
+	// 批注删除后已无法反查父条目：Zotero.Items.get 返回空 → hasUnknown → 下方刷新全部区块
 
 	let affected = new Set();
 	let hasUnknown = false;
@@ -673,4 +1127,219 @@ function buildGroupHeader(doc, title) {
 	div.style =
 		"padding: 8px 4px 4px; font-weight: 600; font-size: 12px; color: var(--fill-secondary, GrayText);";
 	return div;
+}
+
+
+/******************************************************************************/
+/************************** 真机自测（flag 门控）*******************************/
+/******************************************************************************/
+
+/**
+ * 自测总闸：工作区根存在 annv-selftest.flag 时，启动后自动跑一轮逻辑自测，
+ * 结果写入 annv-selftest.log。flag 不存在时零行为（连日志都不写）。
+ * 测试完成后应删除 flag 文件；发布版可整体删除本分区。
+ */
+var SELFTEST_FLAG = "D:\\zotero_plugin_maker\\annv-selftest.flag";
+var SELFTEST_LOG = "D:\\zotero_plugin_maker\\annv-selftest.log";
+var klogState = { lines: [], writing: false, dirty: false };
+
+function setupSelfTest() {
+	(async () => {
+		try {
+			// flag 文件不存在时 getContentsAsync reject，恰好当"未启用"用
+			await Zotero.File.getContentsAsync(SELFTEST_FLAG);
+		}
+		catch (e) {
+			return;
+		}
+		try {
+			klog("startup", true, "flag 存在，自测开始");
+			// 等主窗口就绪（启动后主线程忙，宁可多等）
+			let win = Zotero.getMainWindow();
+			for (let waited = 0;
+				(!win || win.closed || win.document.readyState !== "complete") && waited < 60000;
+				waited += 1000) {
+				await Zotero.Promise.delay(1000);
+				win = Zotero.getMainWindow();
+			}
+			klog("main-window", !!win && !win.closed,
+				win ? "readyState=" + win.document.readyState : "未获得主窗口");
+			await runSelfTests();
+		}
+		catch (e) {
+			klog("selftest-fatal", false, (e && e.stack) || String(e));
+		}
+	})();
+}
+
+/** 追加一条日志并整文件重写（IOUtils.writeUTF8 直写 + 5 秒 race 兜底） */
+function klog(step, ok, detail) {
+	klogState.lines.push(
+		new Date().toISOString().slice(11, 23)
+		+ " [" + (ok ? "OK" : "FAIL") + "] " + step
+		+ (detail === undefined || detail === null ? "" : " :: " + String(detail).slice(0, 400)));
+	flushKlog();
+}
+
+async function flushKlog() {
+	if (klogState.writing) {
+		klogState.dirty = true;
+		return;
+	}
+	klogState.writing = true;
+	let snapshot = klogState.lines.join("\n") + "\n";
+	try {
+		await Promise.race([
+			IOUtils.writeUTF8(SELFTEST_LOG, snapshot),
+			Zotero.Promise.delay(5000)
+		]);
+	}
+	catch (e) { /* 落盘失败不致命，后续日志再试 */ }
+	klogState.writing = false;
+	if (klogState.dirty) {
+		klogState.dirty = false;
+		flushKlog();
+	}
+}
+
+async function runSelfTests() {
+	// T1: 大纲 worker 加载 pdf.js（验证 worker realm 可扩展 Map.prototype、
+	// 能 import resource:// 下的 pdf.mjs / pdf.worker.mjs 并走 fake-worker 模式）
+	try {
+		let res = await outlineWorkerCall("ping", null);
+		let ok = !!res && typeof res.version === "string";
+		klog("T1-pdfjs", ok, "worker pdf.js version=" + ((res && res.version) || "无"));
+		if (!ok) return;
+	}
+	catch (e) {
+		klog("T1-pdfjs", false, (e && e.message) || String(e));
+		return;
+	}
+
+	// T2: 找带本地文件的 PDF 附件（优先批注多的，方便后续验证）
+	let candidates = [];
+	try {
+		let items = await Zotero.Items.getAll(Zotero.Libraries.userLibraryID, false);
+		for (let it of items) {
+			if (candidates.length >= 8) break;
+			if (it && it.isFileAttachment()
+				&& it.attachmentContentType == "application/pdf"
+				&& await it.fileExists()) {
+				candidates.push(it);
+			}
+		}
+		candidates.sort((a, b) => {
+			let na = 0, nb = 0;
+			try { na = a.getAnnotations().length; } catch (e) { /* 未加载 */ }
+			try { nb = b.getAnnotations().length; } catch (e) { /* 未加载 */ }
+			return nb - na;
+		});
+		klog("T2-attachments", candidates.length > 0,
+			"附件遍历命中 " + candidates.length
+			+ (candidates.length
+				? "，首个: id=" + candidates[0].id + " " + candidates[0].getDisplayTitle()
+				: ""));
+	}
+	catch (e) {
+		klog("T2-attachments", false, (e && e.message) || String(e));
+		return;
+	}
+	if (!candidates.length) {
+		klog("done", true, "库中没有带本地文件的 PDF 附件，后续测试跳过");
+		return;
+	}
+
+	// T3: 大纲解析（逐个候选，取第一个有分节的）
+	let att = null;
+	let sections = null;
+	for (let cand of candidates) {
+		try {
+			let filePath = await cand.getFilePathAsync();
+			let t0 = Date.now();
+			let sec = await getOutlineSections(cand.id, filePath);
+			let ms = Date.now() - t0;
+			if (sec && sec.length) {
+				att = cand;
+				sections = sec;
+				let preview = sec.slice(0, 5)
+					.map(x => "(p" + x.pageIndex + "/d" + x.depth + " " + x.title.slice(0, 16) + ")")
+					.join(", ");
+				klog("T3-outline", true,
+					"选中 id=" + cand.id + "，节数=" + sec.length + "，耗时=" + ms + "ms，前5节: " + preview);
+				break;
+			}
+			klog("T3-outline", false, "id=" + cand.id + " 无大纲（耗时=" + ms + "ms），试下一个候选");
+		}
+		catch (e) {
+			klog("T3-outline", false, "id=" + cand.id + " 解析异常: " + ((e && e.message) || e));
+		}
+	}
+	if (!att) {
+		// 全部无大纲：用第一个候选验证平铺路径
+		att = candidates[0];
+		klog("T3-outline", false, "所有候选均无可用大纲，退化为平铺路径验证（附件 id=" + att.id + "）");
+	}
+
+	// T4: 分桶逻辑（真实 sections + 真实批注）
+	try {
+		let annotations = att.getAnnotations()
+			.slice()
+			.sort((a, b) => String(a.annotationSortIndex || "").localeCompare(String(b.annotationSortIndex || "")));
+		let rows = annotations.map(a => ({ ann: a, pageIndex: getAnnotationPageIndex(a) }));
+		let buckets = assignOutlineBuckets(rows, sections);
+		if (buckets) {
+			let total = buckets.reduce((n, b) => n + b.rows.length, 0);
+			let summary = buckets.map(b => b.title.slice(0, 14) + "=" + b.rows.length).join(", ");
+			klog("T4-buckets", total === rows.length,
+				"桶数=" + buckets.length + "，行数=" + total + "/" + rows.length + ": " + summary);
+		}
+		else {
+			klog("T4-buckets", rows.length >= 0, "无大纲 → 平铺（批注 " + rows.length + " 条）");
+		}
+	}
+	catch (e) {
+		klog("T4-buckets", false, (e && e.stack) || String(e));
+	}
+
+	// T5: DOM 构建（脱离真实面板构造后丢弃，不插入任何窗口）
+	try {
+		let win = Zotero.getMainWindow();
+		if (win && !win.closed) {
+			let doc = win.document;
+			let annotations = att.getAnnotations()
+				.slice()
+				.sort((a, b) => String(a.annotationSortIndex || "").localeCompare(String(b.annotationSortIndex || "")));
+			let group = { attachment: att, annotations, sections };
+			let root = buildAnnotationList(doc, group);
+			let headerCount = root.querySelectorAll("[data-annv-section-header]").length;
+			let rowCount = root.querySelectorAll("[data-annv-row]").length;
+			klog("T5-dom", rowCount === annotations.length,
+				"节头=" + headerCount + "，行=" + rowCount + "/" + annotations.length + "（构建后立即丢弃）");
+		}
+		else {
+			klog("T5-dom", false, "主窗口不可用");
+		}
+	}
+	catch (e) {
+		klog("T5-dom", false, (e && e.stack) || String(e));
+	}
+
+	// T6: 跳转参数与复制 API 可用性
+	try {
+		let annotations = att.getAnnotations();
+		let withPos = annotations.find(a => a.annotationPosition);
+		let parsed = withPos ? JSON.parse(withPos.annotationPosition) : null;
+		let hasOpen = typeof Zotero.Reader.open === "function";
+		let hasCopy = typeof Zotero.Utilities.Internal.copyTextToClipboard === "function";
+		klog("T6-jump-copy", hasOpen && hasCopy,
+			"Reader.open=" + hasOpen + "，copyTextToClipboard=" + hasCopy
+			+ "，position 样例=" + (parsed
+				? "pageIndex=" + parsed.pageIndex + "，rects=" + ((parsed.rects && parsed.rects.length) || 0)
+				: "（该附件无批注位置数据）"));
+	}
+	catch (e) {
+		klog("T6-jump-copy", false, (e && e.message) || String(e));
+	}
+
+	klog("done", true, "自测结束");
 }

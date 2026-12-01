@@ -13,6 +13,7 @@
 # 自测循环产物（skill §12 / references/selftest-loop.md；flag 测完必删，日志临时留）
 *-selftest.log
 *-selftest.flag
+annv-*
 
 # 系统杂项
 Thumbs.db
