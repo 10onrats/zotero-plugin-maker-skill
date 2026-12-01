@@ -101,10 +101,37 @@ Zotero.ItemPaneManager.registerInfoRow({
 | `item.getFilePathAsync()` / `PathUtils.toFileURI(path)` | 附件路径 → file:// URI |
 | `Zotero.Notifier.registerObserver(observer, types, id)` | observer.notify(event, type, ids, extraData)；event ∈ add/modify/delete/refresh/trash |
 | `Zotero.debug(str)` / `Zotero.logError(e)` | 日志输出 |
+| `Zotero.Items.getAll(libraryID, onlyTopLevel, includeDeleted, asIDs)` | **第二参是 onlyTopLevel，不是类型过滤**（items.js L122）；附件是子条目，传 `false` 拿全部再自行 `isFileAttachment()` + `attachmentContentType` 过滤 |
+| `new Zotero.Search()` | ⚠️ Zotero 10 实测 `addCondition("contentType", "is", "application/pdf")` 抛 `Invalid condition 'contentType' in hasOperator()`——别用它找 PDF，改用上面的 getAll |
 | bootstrap 沙箱全局 | `Zotero`、`Services`、`DOMParser`、`PathUtils`、`setTimeout`；`rootURI` 结尾带 `/` |
+| bootstrap 沙箱全局（fx140 全量） | wantGlobalProperties 含 `Blob`、`URL`、`fetch`、`FileReader`、`TextDecoder/Encoder` 等（plugins.js L141-156），另 `Object.assign` 注入 `Worker`、`ChromeWorker`、`IOUtils`、`Localization`、`PathUtils`、定时器全套（L163-183）——**`new Worker(blobURL, {type:"module"})` 开箱即用，无需 importGlobalProperties** |
 
 ### Notifier 的坑（参考实现实证）
 
 - 子条目（笔记/注释/附件）变化时 `ids` 是**子条目 ID**；`annotation` 的 delete 事件**无法反查父条目** → 只能刷新全部实例。
 - `item` modify 要向上追溯到 `parentID` 及其父（附件/笔记的父是文献条目），逐个精确刷新对应实例。
 - 通用兜底：拿不准就 `refreshAllSections()`（遍历 onInit 存下的 `refresh()`）。
+- ⚠️ **types 数组不能用 `'annotation'`**（annotations-notes-viewer 1.1.1 实测）：`registerObserver(observer, ["annotation"])` 启动即抛
+  `Invalid type annotation`（Notifier 的合法 type 白名单里没有它），且异常发生在 startup 内 → 插件后续初始化全部中断。
+  监听批注变化用 `["item"]` + 在回调里按 `item.isAnnotation()` 过滤。
+
+## 7. chrome realm 内建原型锁死（fx140 / Zotero 10 实测）与 PDF 解析的 worker realm 方案
+
+**现象**：bootstrap 沙箱（system principal chrome realm）里 `Map.prototype is not extensible`。
+pdf.js 的 `pdf.mjs` 顶层有内建原型 polyfill（`getOrInsertComputed` 等），在主线程 `importESModule("resource://zotero/reader/pdf/build/pdf.mjs")`
+求值时直接抛错 → startup 中断。该锁不是 pref（greprefs.js / prefs.js 均无来源），是 Gecko 140 编译期 lockdown 行为，**主线程无解**。
+
+**解法：把 pdf.js 搬进 Worker**（annotations-notes-viewer 1.1.2 实测通过，worker 内 pdf.js 5.7.0 正常解析大纲）：
+
+1. worker realm 未被锁——Zotero 自带 document-worker 就带同款 polyfill 且正常工作，铁证。
+2. 用沙箱自带的 `Blob` + `URL.createObjectURL` 把 worker 源码字符串做成 blob URL，`new Worker(url, { type: "module" })`（bootstrap 沙箱已注入 `Worker` 全局，见 §6）。
+3. worker 内先 `globalThis.pdfjsWorker = await import("resource://zotero/reader/pdf/build/pdf.worker.mjs")` 再 `getDocument`：
+   pdf.mjs 的 `#initialize()`（16322 行附近）查到 `globalThis.pdfjsWorker.WorkerMessageHandler` 即走 **fake-worker（同线程 LoopbackPort）**分支——
+   不创建嵌套 Worker、不碰 `window.location`（worker realm 无 window，16330 行的真 worker 路径连实参求值都会 ReferenceError），最稳。
+   同时显式设 `lib.GlobalWorkerOptions.workerSrc = "resource://zotero/reader/pdf/build/pdf.worker.mjs"`，防 16429 行 getter 在未设置时 throw。
+4. PDF 字节主线程 `IOUtils.read(filePath)` 读入（Zotero manager.js 同款用法）后 `postMessage(msg, [data.buffer])` transfer 给 worker，worker 协议
+   `{ id, cmd, data }` → `{ id, result }` / `{ id, error }`；worker 单例 + pending 表，`onerror` 时 reject 全部并置空单例下次重建。
+5. `doc.getOutline()` / `getDestination()` / `getPageIndex()` 全在 worker 内做；fake-worker 模式解析在同线程进行，只解析 catalog 成本低。
+
+**无 node 时的语法检查**：Chrome headless 两层验——外层 bootstrap.js 用「XHR 读源码 → 动态插 script → window.onerror」页面抓语法错；
+内嵌 worker 源码字符串是运行时才解析的，另起一页 `new Function(OUTLINE_WORKER_SOURCE)` 单独验（`--allow-file-access-from-files --dump-dom --virtual-time-budget=5000`）。

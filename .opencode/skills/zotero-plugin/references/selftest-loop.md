@@ -79,3 +79,76 @@ Get-Content "$ws\kgb-selftest.log"
    删 flag 后不再发生，不用手工清（下次在该合集正常输入会覆盖）。
 3. 日志文件留着无妨（下次循环步骤 4 会删）；PDF 与 `*.xpi` 不进 git。
 4. 发布版里 setupSelfTest 可整体删除；保留也无害（flag 门控 + 路径写死本机，换机器即静默）。
+
+## 4. annotations-notes-viewer 实测增补（2026-12-02，Zotero 10.0.8 / fx140）
+
+### 4.1 定型安装协议（每轮固定顺序，比 §1 多了三处防呆）
+
+```powershell
+# 0) 杀干净 + 确认真死了（Zotero 主进程 + 2 子进程共 3 个）
+Get-Process zotero -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep -Seconds 3
+(Get-Process zotero -ErrorAction SilentlyContinue) -ne $null   # 必须为 False
+
+# 1) 打包（先升 manifest version）
+powershell -NoProfile -ExecutionPolicy Bypass -File "$ws\<插件>\build.ps1"
+
+# 2) 覆盖 xpi：目标偶发被占用（jar 句柄释放有延迟），先删再拷，拷完验字节数
+Remove-Item $dest -Force -ErrorAction SilentlyContinue
+Copy-Item $xpi $dest -Force
+(Get-Item $dest).Length        # 必须与新打的 xpi 一致
+
+# 3) 删 addonStartup.json.lz4 强制启动重建（务必在 Zotero 未运行时删）
+Remove-Item "<profile>\addonStartup.json.lz4" -Force -ErrorAction SilentlyContinue
+
+# 4) 清旧观测文件 + 建 flag
+Remove-Item "$ws\*-selftest.log", "$ws\*-out.log", "$ws\*-err.log" -Force -ErrorAction SilentlyContinue
+Set-Content "$ws\<插件>-selftest.flag" "run" -Encoding ascii
+
+# 5) stdout/stderr 重定向启动
+Start-Process "<Zotero 安装目录>\zotero.exe" -WorkingDirectory "<Zotero 安装目录>" `
+  -RedirectStandardOutput "$ws\out.log" -RedirectStandardError "$ws\err.log"
+
+# 6) 等 65s → 读日志判读（乱码是控制台显示问题，文件本身 UTF-8）
+Start-Sleep -Seconds 65
+Get-Content "$ws\<插件>-selftest.log" -Encoding UTF8
+```
+
+配套 prefs.js 三行（一次性配置）：
+
+```js
+user_pref("browser.dom.window.dump.enabled", true);   // Zotero.debug 输出落到 stdout
+user_pref("extensions.zotero.debug.log", true);       // Zotero 自身 debug 开关
+user_pref("extensions.autoDisableScopes", 0);         // 手工拷进 extensions/ 的 xpi 不被判禁用
+```
+
+### 4.2 三大坑（全部实测踩过）
+
+1. **旧实例没死透 → 假象「全部没生效」**。第二实例会被 profile 锁挡掉直接退出：stdout 0 字节、
+   extensions.json 不刷新、无自测日志，而**旧实例的窗口还开着**，极易误判成「插件没加载 / 换 xpi
+   失败」。判别法：`Get-Process zotero | Format-Table Id, StartTime, MainWindowTitle -AutoSize`，
+   **看 StartTime 是否是本次启动时间**；两个子进程 MainWindowTitle 为空是正常的。
+   无自测日志时先消歧：没加载 / startup 中断 / await 挂起（见 §4.3）。
+2. **addonStartup.json.lz4 不删 → 新 xpi 不立即应用**。XPIProvider 是二段式：覆盖 xpi 后本轮启动
+   仍可能跑旧版本（extensions.json 里的 version 不变），删掉该文件强制启动时重建最稳。
+   （拷进 extensions/ 的 xpi 属 foreignInstall，`extensions.autoDisableScopes=0` 缺了会被启动即禁用。）
+3. **观测通道 = debug.log + stdout 重定向**。§4.1 三行 pref + `-RedirectStandardOutput/Error` 后，
+   全部 Zotero.debug 落 stdout 文件，插件 startup 抛错连堆栈都在里面——无 node 环境下这就是最强
+   真机观测（比截屏可靠）。控制台显示的 GBK 乱码无害，文件是 UTF-8，用 `Get-Content -Encoding UTF8` 读。
+
+### 4.3 自测代码设计教训
+
+- **首个 klog 必须在第一个 await 之前**：startup 里某个 await 一旦挂起/抛错就一行日志都没有，
+  「无日志」分不清是没加载、startup 中断还是 await 挂起。定型结构：flag 探测 → 立即
+  `klog("startup")` → 主窗口 `readyState` klog → 再逐项跑测试。
+- **关键 await 加超时兜底**：自测里任何 await（如 worker ping）都应 `Promise.race` 一个 15-20s
+  超时写 `klog(..., false, "…超时")`，保证任何情况下日志有结论。
+- **数据 API 先验后用**：`Zotero.Search` 的 `contentType` 条件在 Zotero 10 抛
+  `Invalid condition 'contentType' in hasOperator()`；`Zotero.Items.getAll` 第二参是 onlyTopLevel
+  不是类型过滤，附件是子条目要传 `false`（详见 references/itempane-api.md §6）。跑错 API 会误报
+  「库空」，把功能问题掩盖成环境问题。
+- **手工动 extensions.json**：用 `ReadAllText`/`WriteAllText` 保持 UTF-8（PS5.1
+  `ConvertFrom-Json` 按 ANSI 读，中文字段全坏），改前先备份，且只在 Zotero 关闭时动。
+- **无 node 的语法检查**：Chrome headless 两层验——外层 bootstrap.js 用「XHR 读源码 → 动态插
+  script → window.onerror」抓语法错；内嵌 worker 源码字符串运行时才解析，另用
+  `new Function(workerSource)` 单独验（详见 references/itempane-api.md §7 末尾）。

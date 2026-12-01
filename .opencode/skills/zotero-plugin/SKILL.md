@@ -18,9 +18,9 @@ description: 从零制作、打包、安装、调试、发布 Zotero 10 插件�
 | `references/bootstrap-skeleton.js` | bootstrap.js 完整骨架（生命周期 + 注册 + 渲染去重 + Notifier，改 CONFIG 区即可用）|
 | `references/locale-template.ftl` | FTL 文案模板（固定中文技巧）|
 | `references/build.ps1` | 打包脚本（UTF-8 带 BOM；按脚本所在目录名命名 xpi；纯 PowerShell 零依赖，可直接复用）|
-| `references/itempane-api.md` | 形态一 registerSection 完整契约（源码级：全部钩子 props、渲染去重机制、Do/Don't、行号）|
+| `references/itempane-api.md` | 形态一 registerSection 完整契约（源码级：全部钩子 props、渲染去重机制、Do/Don't、行号；§6 数据 API 速查含 Notifier/getAll/Search 坑，§7 chrome realm Map.prototype 锁死与 PDF 解析的 worker realm 方案）|
 | `references/board-api.md` | 形态二完整契约（MenuManager.registerMenu 源码级契约、覆盖式面板挂载/恢复、Zotero.Prefs 记忆、力导向 SVG、XHTML 坑）|
-| `references/selftest-loop.md` | klog flag 门控真机自测循环（完整 PowerShell 命令、TestA/TestB、日志判读表）|
+| `references/selftest-loop.md` | klog flag 门控真机自测循环（完整 PowerShell 命令、TestA/TestB、日志判读表；§4 定型安装协议 + 三大坑：旧实例假象、addonStartup.json.lz4、stdout 重定向观测法）|
 | `references/troubleshooting.md` | 安装失败全链路排查（含源码行号表、debug 启动参数、覆盖安装句柄占用）|
 
 ## 0. 硬性约束（本项目约定，任何插件都要遵守）
