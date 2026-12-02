@@ -358,11 +358,39 @@ self.onmessage = async (e) => {
 				if (Array.isArray(outline) && outline.length) {
 					sections = await resolveSections(doc, outline);
 				}
+				if (!sections) {
+					// 无内嵌书签（Zotero 阅读器同款兜底）：从正文文本提取大纲
+					sections = await extractOutlineFromText(doc);
+				}
 			}
 			finally {
 				try { await doc.destroy(); } catch (err) { /* 销毁失败忽略 */ }
 			}
 			self.postMessage({ id: msg.id, result: sections });
+			return;
+		}
+		if (msg.cmd === "probe") {
+			var lib3 = await ensureLib();
+			var doc2 = await lib3.getDocument({ data: msg.data }).promise;
+			var probe = null;
+			try {
+				var outline2 = await doc2.getOutline();
+				probe = {
+					ok: true,
+					hasOutline: !!(Array.isArray(outline2) && outline2.length),
+					raw: (Array.isArray(outline2) && outline2.length) ? await probeOutline(doc2, outline2) : null
+				};
+				var extracted = await extractOutlineFromText(doc2);
+				probe.extracted = {
+					ok: extracted != null,
+					count: extracted ? extracted.length : 0,
+					preview: extracted ? extracted.slice(0, 15).map(x => "d" + x.depth + " p" + (x.pageIndex + 1) + " " + x.title) : []
+				};
+			}
+			finally {
+				try { await doc2.destroy(); } catch (err2) { /* 销毁失败忽略 */ }
+			}
+			self.postMessage({ id: msg.id, result: probe });
 			return;
 		}
 		self.postMessage({ id: msg.id, error: "未知命令: " + msg.cmd });
@@ -419,6 +447,292 @@ async function resolveSections(doc, outline) {
 	sections.sort((a, b) => a.pageIndex - b.pageIndex);
 	return sections;
 }
+
+/** 诊断：扁平化原始大纲，统计 dest 类型并采样前 12 项的目标页 */
+async function probeOutline(doc, outline) {
+	var flat = [];
+	var walk = (items, depth) => {
+		if (!Array.isArray(items)) return;
+		for (var entry of items) {
+			if (!entry || typeof entry !== "object") continue;
+			flat.push({ title: String(entry.title || ""), dest: entry.dest, url: entry.url || null, depth: depth });
+			walk(entry.items, depth + 1);
+		}
+	};
+	walk(outline, 0);
+	var dest = { array: 0, string: 0, none: 0, other: 0 };
+	var url = 0;
+	var samples = [];
+	for (var entry of flat) {
+		if (entry.url) url++;
+		if (Array.isArray(entry.dest)) dest.array++;
+		else if (typeof entry.dest === "string") dest.string++;
+		else if (entry.dest === null || entry.dest === undefined) dest.none++;
+		else dest.other++;
+		if (samples.length < 12) {
+			var pi = null;
+			var dt = Array.isArray(entry.dest) ? "array" : (typeof entry.dest === "string" ? "string" : String(entry.dest));
+			try {
+				if (Array.isArray(entry.dest)) {
+					pi = await doc.getPageIndex(entry.dest[0]);
+				}
+				else if (typeof entry.dest === "string") {
+					var ex = await doc.getDestination(entry.dest);
+					if (Array.isArray(ex) && ex.length) pi = await doc.getPageIndex(ex[0]);
+				}
+			}
+			catch (err) { pi = "ERR:" + err.message; }
+			samples.push({ t: entry.title.slice(0, 40), d: entry.depth, dt: dt, pi: pi, u: entry.url ? 1 : 0 });
+		}
+	}
+	return { top: outline.length, flat: flat.length, url: url, dest: dest, samples: samples };
+}
+
+/** 全大写判定（忽略非字母；Zotero extractOutline 同款语义） */
+function isAllUpperText(text) {
+	for (var i = 0; i < text.length; i++) {
+		var ch = text.charAt(i);
+		if (ch !== ch.toUpperCase()) return false;
+	}
+	return true;
+}
+
+/** 小写字母开头判定（Zotero startsWithLowerCase 同款语义） */
+function startsWithLower(text) {
+	for (var i = 0; i < text.length; i++) {
+		var ch = text.charAt(i);
+		if (ch.toLowerCase() !== ch.toUpperCase()) return ch === ch.toLowerCase();
+	}
+	return false;
+}
+
+/** 解析行首编号 "1.2.3" → [1,2,3]（Zotero parseNumberParts 同款：只认 1-9 和点） */
+function parseNumberParts(text) {
+	var i = 0;
+	while (i < text.length
+		&& ((text.charCodeAt(i) >= 49 && text.charCodeAt(i) <= 57) || text.charAt(i) === ".")) {
+		i++;
+	}
+	if (!i) return [];
+	return text.slice(0, i).split(".")
+		.map(x => parseInt(x, 10))
+		.filter(x => !isNaN(x));
+}
+
+function findLastIndexBy(arr, fn) {
+	for (var i = arr.length - 1; i >= 0; i--) {
+		if (fn(arr[i])) return i;
+	}
+	return -1;
+}
+
+/**
+ * 无内嵌书签时从正文文本提取大纲——规则对齐 Zotero 10 reader 内置的
+ * extractOutline（字号聚类分组 → References/Bibliography 定顶层 → 编号分层），
+ * 使插件分节与阅读器左侧「目录」面板显示的大纲一致。
+ * 输入用官方 getTextContent（行级近似 Zotero 的字符流），输出 [{ key, title, depth, pageIndex }]。
+ */
+async function extractOutlineFromText(doc) {
+	var pagesNum = doc.numPages || 1;
+	var last = Math.min(pagesNum - 1, 99); // Zotero 只分析前 100 页
+
+	// 1. 逐页取文本行
+	var lines = [];
+	var fontWeight = new Map(); // fontName -> 字符量（求主字体）
+	var order = 0;
+	for (var p = 0; p <= last; p++) {
+		var page;
+		try { page = await doc.getPage(p); }
+		catch (pe) { continue; }
+		var tc = await page.getTextContent();
+		var cur = null;
+		var flush = function () {
+			if (!cur) return;
+			var text = cur.parts.join(" ").replace(/\\s+/g, " ").trim();
+			if (text) {
+				lines.push({
+					pageIndex: p,
+					order: order++,
+					text: text,
+					fontName: cur.fontName,
+					fontSize: Math.round(cur.fontSize * 10) / 10,
+					upper: isAllUpperText(text)
+				});
+			}
+			cur = null;
+		};
+		for (var item of tc.items) {
+			var str = item.str || "";
+			if (str) {
+				var y = item.transform[5];
+				if (cur && Math.abs(y - cur.y) > 2) flush();
+				if (!cur) {
+					cur = { y: y, parts: [], fontName: item.fontName, fontSize: Math.hypot(item.transform[2], item.transform[3]) };
+				}
+				cur.parts.push(str);
+				fontWeight.set(item.fontName, (fontWeight.get(item.fontName) || 0) + str.length);
+			}
+			if (item.hasEOL) flush();
+		}
+		flush();
+	}
+	if (!lines.length) return null;
+	var mainFont = "";
+	var bestW = -1;
+	for (var kv of fontWeight) {
+		if (kv[1] > bestW) { bestW = kv[1]; mainFont = kv[0]; }
+	}
+
+	// 2. 候选标题行：行首字体非主字体、非句点结尾、非小写开头、长度 < 100
+	var cand = [];
+	for (var line of lines) {
+		if (line.fontName === mainFont) continue;
+		var text = line.text;
+		if (!text || text.length >= 100) continue;
+		if (text.charAt(text.length - 1) === ".") continue;
+		if (startsWithLower(text)) continue;
+		// 纯数字/符号行（图表轴刻度如 "1.5 2 2.5 3 0 2"）不算标题候选
+		if (text.replace(/[0-9.\\s]/g, "").length < 2) continue;
+		line.fontID = line.fontName + "-" + line.fontSize + (line.upper ? "-U" : "");
+		line.numberParts = parseNumberParts(text);
+		cand.push(line);
+	}
+
+	// 3. 相邻同 fontID 行合并（跨行标题；大写属性规则同 Zotero）
+	var ranges = [];
+	for (var c of cand) {
+		var prev = ranges.length ? ranges[ranges.length - 1] : null;
+		if (prev && c.order === prev.lastOrder + 1
+			&& c.fontID === prev.fontID
+			&& (!prev.upper || prev.upper === c.upper)) {
+			prev.text += " " + c.text;
+			prev.lastOrder = c.order;
+		}
+		else {
+			ranges.push({
+				text: c.text,
+				fontID: c.fontID,
+				fontSize: c.fontSize,
+				pageIndex: c.pageIndex,
+				order: c.order,
+				lastOrder: c.order,
+				upper: c.upper,
+				numberParts: c.numberParts
+			});
+		}
+	}
+
+	// 4. 按 fontID 分组（字号降序）、组 ≥ 3、prevalent、去重
+	var groups = new Map();
+	for (var r of ranges) {
+		if (!groups.has(r.fontID)) groups.set(r.fontID, []);
+		groups.get(r.fontID).push(r);
+	}
+	var fontRanges = Array.from(groups.values());
+	fontRanges.sort((a, b) => b[0].fontSize - a[0].fontSize);
+	fontRanges = fontRanges.filter(g => g.length >= 3);
+	var spanLimit = pagesNum / 2; // Zotero 同款：跨度 ≥ 全文档页数一半才算 prevalent
+	var prevalent = new Set();
+	for (var g of fontRanges) {
+		var min = Infinity, max = -Infinity;
+		for (var r2 of g) {
+			min = Math.min(min, r2.pageIndex);
+			max = Math.max(max, r2.pageIndex);
+		}
+		if (max - min >= spanLimit) prevalent.add(g);
+	}
+	var hasDup = (g) => {
+		var s = new Set();
+		for (var r3 of g) {
+			if (s.has(r3.text)) return true;
+			s.add(r3.text);
+		}
+		return false;
+	};
+
+	// 5. 顶层 h1：References/Bibliography/参考文献 等关键词所在组（比它字号更大的组丢弃）
+	var keywords = ["references", "bibliography", "acknowledgments", "bibliographie", "参考文献", "致谢"];
+	var h1 = [];
+	for (var i = 0; i < fontRanges.length; i++) {
+		var g2 = fontRanges[i];
+		if (!prevalent.has(g2) || hasDup(g2)) continue;
+		for (var r4 of g2) {
+			if (keywords.indexOf(r4.text.toLowerCase()) >= 0) {
+				h1 = g2;
+				fontRanges.splice(0, i + 1);
+				break;
+			}
+		}
+		if (h1.length) break;
+	}
+	if (!h1.length) {
+		// 增强：无关键词时取字号最大的 prevalent 组当顶层（Zotero 无此兜底，书/无 References 文献需要）
+		for (var g3 of fontRanges) {
+			if (prevalent.has(g3) && !hasDup(g3) && g3.length >= 4) {
+				h1 = g3;
+				fontRanges.splice(0, fontRanges.indexOf(g3) + 1);
+				break;
+			}
+		}
+	}
+
+	// 6. 编号分层（1.1 → 二级，1.1.1 → 三级；校验编号连续性同 Zotero getItemsWithDepth）
+	var getItemsWithDepth = (parentItems, rangeGroups, depth) => {
+		var depthGroups = [];
+		for (var gs of rangeGroups) {
+			var items = gs.filter(x => x.numberParts.length === depth + 1);
+			var unique = new Set(items.map(x => x.numberParts.join(".")));
+			if (items.length && items.length === unique.size) {
+				var failed = false;
+				for (var i2 = 1; i2 < items.length; i2++) {
+					var prevD = items[i2 - 1];
+					var it = items[i2];
+					var a = prevD.numberParts[depth - 1];
+					var b = it.numberParts[depth - 1];
+					if (a !== b) {
+						var aa = findLastIndexBy(parentItems, x => x.order < prevD.order);
+						var bb = findLastIndexBy(parentItems, x => x.order < it.order);
+						if (b - a !== bb - aa) { failed = true; break; }
+					}
+				}
+				if (!failed) depthGroups.push(items);
+			}
+		}
+		if (!depthGroups.length) return [];
+		return depthGroups.sort((x, y) => y.length - x.length)[0];
+	};
+	for (var h of h1) h.depth = 0;
+	var h2 = [], h3 = [];
+	var d1 = getItemsWithDepth(h1, fontRanges, 1);
+	if (d1.length >= 2) {
+		h2 = d1;
+		for (var h2r of h2) h2r.depth = 1;
+		var d2 = getItemsWithDepth(h2, fontRanges, 2);
+		if (d2.length >= 2) {
+			h3 = d2;
+			for (var h3r of h3) h3r.depth = 2;
+		}
+	}
+	else if (fontRanges.length && !hasDup(fontRanges[0])) {
+		h2 = fontRanges[0];
+		for (var h2r2 of h2) h2r2.depth = 1;
+	}
+	if (h1.length < 4) return null; // Zotero 同款阈值
+
+	// 7. 按 order 输出平铺节
+	var items2 = h1.concat(h2, h3);
+	items2.sort((a, b) => a.order - b.order);
+	var out = [];
+	for (var it2 of items2) {
+		out.push({
+			key: it2.pageIndex + "\\n" + it2.depth + "\\n" + it2.text,
+			title: it2.text,
+			depth: it2.depth,
+			pageIndex: it2.pageIndex
+		});
+	}
+	return out.length ? out : null;
+}
 `;
 
 /** 惰性创建大纲解析 worker（bootstrap 沙箱已注入 Worker 全局，system principal） */
@@ -455,19 +769,38 @@ function getOutlineWorker() {
 	return worker;
 }
 
-/** 向大纲 worker 发一个请求并等待结果；data（Uint8Array）以 transfer 方式发送 */
-function outlineWorkerCall(cmd, data) {
+/** 向大纲 worker 发一个请求并等待结果；data（Uint8Array）以 transfer 方式发送。
+ * timeoutMs 超时后 reject 并终止重建 worker（正文提取兜底最多扫 100 页，可能较慢） */
+function outlineWorkerCall(cmd, data, timeoutMs) {
 	let worker = getOutlineWorker();
 	let id = ++_outlineWorkerSeq;
 	return new Promise((resolve, reject) => {
-		_outlineWorkerPending.set(id, { resolve, reject });
+		let settled = false;
+		let finish = (fn, val) => {
+			if (settled) return;
+			settled = true;
+			_outlineWorkerPending.delete(id);
+			fn(val);
+		};
+		_outlineWorkerPending.set(id, {
+			resolve: v => finish(resolve, v),
+			reject: e => finish(reject, e)
+		});
+		if (timeoutMs > 0) {
+			Zotero.Promise.delay(timeoutMs).then(() => {
+				finish(reject, new Error("大纲 worker 超时（" + timeoutMs + "ms）: " + cmd));
+				// worker 可能仍在执行长任务：终止并重建，避免卡住后续请求
+				try { worker.terminate(); } catch (e) { /* 忽略 */ }
+				_outlineWorkerPending.clear();
+				_outlineWorker = null;
+			});
+		}
 		try {
 			if (data) worker.postMessage({ id, cmd, data }, [data.buffer]);
 			else worker.postMessage({ id, cmd });
 		}
 		catch (e) {
-			_outlineWorkerPending.delete(id);
-			reject(e);
+			finish(reject, e);
 		}
 	});
 }
@@ -492,7 +825,8 @@ async function getOutlineSections(attachmentID, filePath) {
 	let sections = null;
 	try {
 		let data = await IOUtils.read(filePath);
-		sections = await outlineWorkerCall("outline", data);
+		// 正文提取兜底最多扫 100 页，30s 超时按平铺处理
+		sections = await outlineWorkerCall("outline", data, 30000);
 	}
 	catch (e) {
 		Zotero.debug("annotations-notes-viewer: PDF 大纲解析失败，改用平铺显示: " + e);
@@ -1339,6 +1673,64 @@ async function runSelfTests() {
 	}
 	catch (e) {
 		klog("T6-jump-copy", false, (e && e.message) || String(e));
+	}
+
+	// T7: 定向诊断——标题含 "How Temporal Focus Shapes" 的文献的 PDF 大纲与批注归属
+	try {
+		let items2 = await Zotero.Items.getAll(Zotero.Libraries.userLibraryID, false);
+		let target = null;
+		for (let it of items2) {
+			if (it && it.isRegularItem()
+				&& String(it.getField("title") || "").indexOf("How Temporal Focus Shapes") >= 0) {
+				target = it;
+				break;
+			}
+		}
+		if (!target) {
+			klog("T7-probe", false, "未找到标题含 How Temporal Focus Shapes 的顶层文献");
+		}
+		else {
+			let pdfAtt = null;
+			for (let aid of target.getAttachments()) {
+				let a = Zotero.Items.get(aid);
+				if (a && a.attachmentContentType == "application/pdf") { pdfAtt = a; break; }
+			}
+			if (!pdfAtt) {
+				klog("T7-probe", false, "文献 id=" + target.id + " 无 PDF 附件");
+			}
+			else {
+				let filePath = await pdfAtt.getFilePathAsync();
+				klog("T7-probe", true,
+					"文献 id=" + target.id + "，PDF 附件 id=" + pdfAtt.id + "，路径=" + filePath);
+				let data = await IOUtils.read(filePath);
+				let probe = await outlineWorkerCall("probe", data, 60000);
+				klog("T7-outline-raw", !!probe && probe.ok,
+					probe ? JSON.stringify(probe) : "probe 无返回");
+				let sec = await getOutlineSections(pdfAtt.id, filePath);
+				klog("T7-sections", true, sec
+					? "节数=" + sec.length + "，前6节: "
+						+ sec.slice(0, 6)
+							.map(x => "(p" + x.pageIndex + "/d" + x.depth + " " + x.title.slice(0, 20) + ")")
+							.join(", ")
+					: "getOutlineSections 返回 null → 平铺");
+				let annotations = pdfAtt.getAnnotations().slice()
+					.sort((a, b) => String(a.annotationSortIndex || "").localeCompare(String(b.annotationSortIndex || "")));
+				let rows = annotations.map(a => ({ ann: a, pageIndex: getAnnotationPageIndex(a) }));
+				let pnull = rows.filter(r => r.pageIndex === null).length;
+				let pvals = rows.filter(r => r.pageIndex !== null).map(r => r.pageIndex);
+				let buckets = assignOutlineBuckets(rows, sec);
+				klog("T7-buckets", true,
+					"批注=" + rows.length
+					+ "，pageIndex null=" + pnull
+					+ (pvals.length ? "，范围=" + Math.min.apply(null, pvals) + "-" + Math.max.apply(null, pvals) : "")
+					+ "，buckets=" + (buckets
+						? buckets.map(b => b.title.slice(0, 14) + "=" + b.rows.length).join(", ")
+						: "null（平铺）"));
+			}
+		}
+	}
+	catch (e) {
+		klog("T7-probe", false, (e && e.stack) || String(e));
 	}
 
 	klog("done", true, "自测结束");
