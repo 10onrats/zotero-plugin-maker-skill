@@ -135,3 +135,23 @@ pdf.js 的 `pdf.mjs` 顶层有内建原型 polyfill（`getOrInsertComputed` 等�
 
 **无 node 时的语法检查**：Chrome headless 两层验——外层 bootstrap.js 用「XHR 读源码 → 动态插 script → window.onerror」页面抓语法错；
 内嵌 worker 源码字符串是运行时才解析的，另起一页 `new Function(OUTLINE_WORKER_SOURCE)` 单独验（`--allow-file-access-from-files --dump-dom --virtual-time-budget=5000`）。
+
+## 8. PDF 大纲两级方案与正文提取兜底（annotations-notes-viewer 1.1.7 实测）
+
+**Zotero 10 阅读器目录是两级方案**（omni.ja 解包 `pdf.worker.mjs` → `Module.getOutline()`）：
+`getExistingOutline()`（PDF 内嵌书签）→ 空则 `extractOutline()`（**用正文文本反推大纲**）。用户在阅读器看到的大纲是后者的结果；
+插件只调 pdf.js `doc.getOutline()` 就只读书签，无书签 PDF 大纲为空（annotations-notes-viewer 1.1.5 分节失效的根因）。
+原版源码 grep `function extractOutline` / `getItemsWithDepth` / `parseNumberParts` 可核对。
+
+**extractOutline 复刻要点**（在插件 worker 源内实装 `extractOutlineFromText`）：
+- `getTextContent` 按页收行（行级近似 Zotero 的字符流）；主字体 = 各页首行字体众数；候选行 = 非主字体、`text.length < 100`、非句点结尾、非小写开头，**并剔除纯数字/符号行**——图表轴刻度如 `"1.5 2 2.5 3 0 2"` 会伪装成编号标题混进 h2（1.1.7 修复）。
+- `fontID = fontName + "-" + fontSize + (全大写 ? "-U" : "")`；**相邻同 fontID 行合并成一个 range**——mock 测试里相邻标题会被并成一组而整组消失，组内 <3 项被滤掉；真实 PDF 标题间必隔正文所以没事。
+- 字号聚类组过滤：组 ≥3 项；**prevalent 判定 = 组跨度 ≥ 全文档页数一半（`pagesNum / 2`，不是 `min(pagesNum,100)/2`）**。
+- 关键词组（References/Bibliography 等，须组内文本无重复）定 h1；编号 `1.1`/`1.1.1` 经 `getItemsWithDepth` 校验（同级父编号间隔连续性 + 去重）后取最大组定 h2/h3。
+- **原版怪癖（照抄才与阅读器一致）**：`h1.length < 4` 直接返回 null（宁可无大纲）；h3 建树时 `depth = 0` 与顶层同级；末尾 leaf 编号扫描是死代码，不用复刻。
+- 增强偏差（有意超出原版）：关键词加「参考文献/致谢」；无关键词时取最大 prevalent 组当 h1；纯数字行过滤。
+- worker 源是模板字面量：内部正则的 `\s` 必须写 `\\s`（单反斜杠运行时退化成字面量 `s`），key 分隔符同理写 `"\\n"`。
+
+**超时保护**：worker 调用必须带超时——reject 后 `worker.terminate()` + 重建单例 + 结果缓存 null（平铺到文件变化/重启）；bootstrap 作用域没有 `Zotero.setTimeout`，用 `Zotero.Promise.delay` 做 race。
+
+**验证方法**：先 mock 单测（Chrome headless eval worker 源片段 + 构造 `getTextContent` 假 doc，覆盖编号/无编号/关键词缺失/纯正文/轴刻度五场景）再真机 klog 自测；mock 测不到**组竞争**——刻度组曾以「最大组」身份挤掉真 h2 组，靠真机 `probe.extracted.preview` 才暴露。
