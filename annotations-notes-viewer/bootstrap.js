@@ -59,6 +59,22 @@ var REMOVED_TAGS_SELECTOR =
 	"form, input, button, textarea, select, option, video, audio, source, track, " +
 	"dialog, template, slot, canvas, math, svg";
 
+/******************************************************************************/
+/******************************* 面板自由缩放 **********************************/
+/******************************************************************************/
+
+// 缩放持久化：extensions.zotero.annnotes.zoom（×100 整数 60–250 存 prefs——
+// Zotero.Prefs.set 对新建 pref 的非整数值会直接抛错；步长 0.1，1 = 默认）。
+// 内容行全部用 em 排版（基准字号 12px），改 body 根字号即可整体缩放；
+// 缩放/渲染后顺带清掉平台 --open-height 残留 px，避免内容被裁剪看不到。
+var ZOOM_PREF = "annnotes.zoom";
+var ZOOM_MIN = 0.6;
+var ZOOM_MAX = 2.5;
+var ZOOM_STEP = 0.1;
+var uiZoom = 1; // startup 里从 prefs 读回真实值
+/** 已绑定 Ctrl+滚轮缩放的 body 元素（body 跨渲染复用，其子元素会被替换） */
+var zoomWheelBound = new WeakSet();
+
 
 /******************************************************************************/
 /******************************* 生命周期钩子 **********************************/
@@ -66,6 +82,15 @@ var REMOVED_TAGS_SELECTOR =
 
 async function startup(data, reason) {
 	await Zotero.initializationPromise;
+
+	// 面板缩放：读回持久化值（×100 整数，缺省/非法回退 1）
+	try {
+		uiZoom = Math.min(ZOOM_MAX,
+			Math.max(ZOOM_MIN, (Number(Zotero.Prefs.get(ZOOM_PREF)) || 100) / 100));
+	}
+	catch (e) {
+		uiZoom = 1;
+	}
 
 	// rootURI 以 "/" 结尾，来自 startup 参数；兜底用 resourceURI
 	let rootURI = data.rootURI || data.resourceURI.spec;
@@ -192,6 +217,7 @@ function renderAnnotationsSync({ doc, body, item, setEnabled }) {
 		return;
 	}
 	setEnabled(true);
+	mountZoomToolbar(doc, body);
 	body.appendChild(buildTextBlock(doc, "加载中…"));
 }
 
@@ -205,6 +231,7 @@ async function renderAnnotationsAsync({ doc, body, item, setEnabled, setSectionS
 		return;
 	}
 	setEnabled(true);
+	mountZoomToolbar(doc, body);
 	body.appendChild(buildTextBlock(doc, "加载中…"));
 
 	// 收集注释：常规文献 → 子附件注释；附件 → 自身注释
@@ -214,6 +241,7 @@ async function renderAnnotationsAsync({ doc, body, item, setEnabled, setSectionS
 
 	if (total === 0) {
 		body.replaceChildren();
+		mountZoomToolbar(doc, body);
 		body.appendChild(buildTextBlock(doc, "该文献没有注释"));
 		return;
 	}
@@ -239,6 +267,7 @@ async function renderAnnotationsAsync({ doc, body, item, setEnabled, setSectionS
 	if (!isCurrentRender(inst, seq, item)) return;
 
 	body.replaceChildren();
+	mountZoomToolbar(doc, body);
 	let root = doc.createElement("div");
 	for (let group of groups) {
 		if (!group.annotations.length) continue;
@@ -932,9 +961,9 @@ function buildSectionHeader(doc, bucket, count, collapsed) {
 	let header = doc.createElement("div");
 	header.dataset.annvSectionHeader = bucket.key;
 	header.style =
-		"display: flex; align-items: center; gap: 5px; padding: 4px; margin-top: 2px;"
-		+ " background: var(--fill-quinary, rgba(127,127,127,0.12)); border-radius: 4px;"
-		+ " cursor: pointer; user-select: none; font-size: 12px;";
+		"display: flex; align-items: center; gap: 0.42em; padding: 0.33em; margin-top: 0.17em;"
+		+ " background: var(--fill-quinary, rgba(127,127,127,0.12)); border-radius: 0.33em;"
+		+ " cursor: pointer; user-select: none;";
 	header.setAttribute("title", "点击展开或收起本节");
 
 	header.appendChild(buildChevronSVG(doc, collapsed));
@@ -944,12 +973,12 @@ function buildSectionHeader(doc, bucket, count, collapsed) {
 	titleEl.style =
 		"flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"
 		+ " font-weight: 600;"
-		+ (bucket.depth > 0 ? " padding-left: " + (bucket.depth * 10) + "px;" : "");
+		+ (bucket.depth > 0 ? " padding-left: " + (bucket.depth * 0.83) + "em;" : "");
 	header.appendChild(titleEl);
 
 	let countEl = doc.createElement("span");
 	countEl.textContent = count + " 条";
-	countEl.style = "flex: none; color: var(--fill-secondary, GrayText); font-size: 11px;";
+	countEl.style = "flex: none; color: var(--fill-secondary, GrayText); font-size: 0.92em;";
 	header.appendChild(countEl);
 
 	return header;
@@ -962,7 +991,7 @@ function buildChevronSVG(doc, collapsed) {
 	svg.setAttribute("width", "12");
 	svg.setAttribute("height", "12");
 	svg.setAttribute("viewBox", "0 0 12 12");
-	svg.setAttribute("style", "flex: none; transition: transform 0.15s;");
+	svg.setAttribute("style", "flex: none; width: 1em; height: 1em; transition: transform 0.15s;");
 	let path = doc.createElementNS(NS, "path");
 	path.setAttribute("d", "M2.5 4.5 L6 8 L9.5 4.5");
 	path.setAttribute("fill", "none");
@@ -1036,17 +1065,17 @@ function buildAnnotationRow(doc, ann, attachmentItemID) {
 
 	let row = doc.createElement("div");
 	row.style =
-		"padding: 6px 4px; border-bottom: 1px solid var(--fill-tertiary, rgba(127,127,127,0.25)); font-size: 12px;"
+		"padding: 0.5em 0.33em; border-bottom: 1px solid var(--fill-tertiary, rgba(127,127,127,0.25));"
 		+ (attachmentItemID ? " cursor: pointer;" : "");
 	row.dataset.annvRow = "1";
 
 	// 头部：颜色圆点 + 类型名 + 页码
 	let head = doc.createElement("div");
-	head.style = "display: flex; align-items: center; gap: 6px;";
+	head.style = "display: flex; align-items: center; gap: 0.5em;";
 
 	let dot = doc.createElement("span");
 	dot.style =
-		"display: inline-block; width: 8px; height: 8px; border-radius: 50%; background-color: "
+		"display: inline-block; width: 0.67em; height: 0.67em; border-radius: 50%; background-color: "
 		+ color + "; flex: none;";
 	head.appendChild(dot);
 
@@ -1059,7 +1088,7 @@ function buildAnnotationRow(doc, ann, attachmentItemID) {
 	if (pageText) {
 		let pageLabel = doc.createElement("span");
 		pageLabel.textContent = pageText;
-		pageLabel.style = "color: var(--fill-secondary, GrayText); font-size: 11px;";
+		pageLabel.style = "color: var(--fill-secondary, GrayText); font-size: 0.92em;";
 		head.appendChild(pageLabel);
 	}
 
@@ -1068,7 +1097,7 @@ function buildAnnotationRow(doc, ann, attachmentItemID) {
 	copyBtn.textContent = "复制";
 	copyBtn.style =
 		"margin-left: auto; flex: none; color: var(--accent-blue, #3074c8);"
-		+ " font-size: 11px; cursor: pointer; user-select: none;";
+		+ " font-size: 0.92em; cursor: pointer; user-select: none;";
 	copyBtn.addEventListener("click", (event) => {
 		event.stopPropagation(); // 不触发行的跳转
 		if (copyAnnotationText(ann)) {
@@ -1086,14 +1115,14 @@ function buildAnnotationRow(doc, ann, attachmentItemID) {
 		let quote = doc.createElement("div");
 		quote.textContent = text;
 		quote.style =
-			"margin-top: 3px; margin-left: 14px; padding: 2px 6px; border-left: 2px solid " + color + ";";
+			"margin-top: 0.25em; margin-left: 1.17em; padding: 0.17em 0.5em; border-left: 2px solid " + color + ";";
 		row.appendChild(quote);
 	}
 
 	// 我的注释（评论，HTML 内容，净化后显示）
 	if (ann.annotationComment) {
 		let comment = doc.createElement("div");
-		comment.style = "margin-top: 3px; margin-left: 14px; line-height: 1.5;";
+		comment.style = "margin-top: 0.25em; margin-left: 1.17em; line-height: 1.5;";
 		comment.appendChild(importSanitizedHTML(doc, ann.annotationComment));
 		row.appendChild(comment);
 	}
@@ -1102,7 +1131,7 @@ function buildAnnotationRow(doc, ann, attachmentItemID) {
 	if (type === "image" || type === "ink") {
 		let img = buildAnnotationImage(doc, ann);
 		if (img) {
-			img.style = "display: block; margin-top: 4px; margin-left: 14px; max-width: 100%;";
+			img.style = "display: block; margin-top: 0.33em; margin-left: 1.17em; max-width: 100%;";
 			row.appendChild(img);
 		}
 	}
@@ -1166,6 +1195,7 @@ function renderNotesSync({ doc, body, item, setEnabled }) {
 		return;
 	}
 	setEnabled(true);
+	mountZoomToolbar(doc, body);
 	body.appendChild(buildTextBlock(doc, "加载中…"));
 }
 
@@ -1179,6 +1209,7 @@ async function renderNotesAsync({ doc, body, item, setEnabled, setSectionSummary
 		return;
 	}
 	setEnabled(true);
+	mountZoomToolbar(doc, body);
 	body.appendChild(buildTextBlock(doc, "加载中…"));
 
 	let notes = [];
@@ -1195,11 +1226,13 @@ async function renderNotesAsync({ doc, body, item, setEnabled, setSectionSummary
 
 	if (!notes.length) {
 		body.replaceChildren();
+		mountZoomToolbar(doc, body);
 		body.appendChild(buildTextBlock(doc, "该文献没有笔记"));
 		return;
 	}
 
 	body.replaceChildren();
+	mountZoomToolbar(doc, body);
 	let root = doc.createElement("div");
 	for (let note of notes) {
 		root.appendChild(await buildNoteRow(doc, note));
@@ -1211,7 +1244,7 @@ async function renderNotesAsync({ doc, body, item, setEnabled, setSectionSummary
 async function buildNoteRow(doc, note) {
 	let row = doc.createElement("div");
 	row.style =
-		"padding: 8px 4px; border-bottom: 1px solid var(--fill-tertiary, rgba(127,127,127,0.25)); font-size: 12px;";
+		"padding: 0.67em 0.33em; border-bottom: 1px solid var(--fill-tertiary, rgba(127,127,127,0.25));";
 
 	// 笔记标题
 	let title = "";
@@ -1226,7 +1259,7 @@ async function buildNoteRow(doc, note) {
 	}
 	let titleEl = doc.createElement("div");
 	titleEl.textContent = title;
-	titleEl.style = "font-weight: 600; margin-bottom: 4px;";
+	titleEl.style = "font-weight: 600; margin-bottom: 0.33em;";
 	row.appendChild(titleEl);
 
 	// 笔记正文（HTML 净化后全文显示）
@@ -1427,6 +1460,113 @@ function callRefresh(inst) {
 
 
 /******************************************************************************/
+/******************************* 面板自由缩放 **********************************/
+/******************************************************************************/
+
+/** body 根字号（12px 基准 × 缩放），内容行全部 em 排版随之整体缩放 */
+function zoomRootFontSize() {
+	return (12 * uiZoom).toFixed(2) + "px";
+}
+
+/** 把当前缩放应用到全部已挂载区块：根字号 + 工具条百分比 + 裁剪兜底 */
+function applyZoomToBodies() {
+	for (let [body] of Array.from(sectionInstances)) {
+		if (!body.isConnected) continue;
+		body.style.fontSize = zoomRootFontSize();
+		let label = body.querySelector("[data-annv-zoom-label]");
+		if (label) label.textContent = Math.round(uiZoom * 100) + "%";
+		fixOpenHeightClipping(body);
+	}
+}
+
+/** 修改缩放：钳制到 [ZOOM_MIN, ZOOM_MAX] 并按 0.1 取整 → 持久化 → 实时生效 */
+function applyZoom(value) {
+	uiZoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(value * 10) / 10));
+	try {
+		Zotero.Prefs.set(ZOOM_PREF, Math.round(uiZoom * 100));
+	}
+	catch (e) {
+		Zotero.logError(e);
+	}
+	applyZoomToBodies();
+}
+
+/**
+ * 缩放工具条：A− / 百分比 / A+ / 重置，另支持在面板上 Ctrl+滚轮缩放。
+ * 每次内容装配后挂一次（replaceChildren 会把它清掉），置于内容顶部；
+ * 同时在 body 根元素应用当前缩放（em 排版即时生效，无需重渲染）。
+ */
+function mountZoomToolbar(doc, body) {
+	body.style.fontSize = zoomRootFontSize();
+
+	// Ctrl+滚轮缩放：body 元素跨渲染复用，只绑一次
+	if (!zoomWheelBound.has(body)) {
+		zoomWheelBound.add(body);
+		body.addEventListener("wheel", (event) => {
+			if (!event.ctrlKey) return;
+			event.preventDefault(); // 阻止 Gecko 默认的整页缩放
+			event.stopPropagation();
+			applyZoom(uiZoom + (event.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP));
+		}, { passive: false, capture: true });
+	}
+
+	let bar = doc.createElement("div");
+	bar.dataset.annvZoomBar = "1";
+	bar.style =
+		"display: flex; align-items: center; gap: 0.33em; justify-content: flex-end;"
+		+ " padding: 0.17em 0.33em; margin-bottom: 0.17em;"
+		+ " color: var(--fill-secondary, GrayText); font-size: 0.92em; user-select: none;";
+
+	let mkBtn = (text, tip) => {
+		let btn = doc.createElement("span");
+		btn.textContent = text;
+		btn.setAttribute("title", tip);
+		btn.style =
+			"flex: none; padding: 0.1em 0.5em; border-radius: 0.33em;"
+			+ " background: var(--fill-quinary, rgba(127,127,127,0.12)); cursor: pointer;";
+		return btn;
+	};
+
+	let minus = mkBtn("A−", "缩小（Ctrl+滚轮，最小 " + Math.round(ZOOM_MIN * 100) + "%）");
+	minus.addEventListener("click", () => applyZoom(uiZoom - ZOOM_STEP));
+	let label = doc.createElement("span");
+	label.dataset.annvZoomLabel = "1";
+	label.textContent = Math.round(uiZoom * 100) + "%";
+	label.style = "flex: none; min-width: 3.2em; text-align: center;";
+	let plus = mkBtn("A+", "放大（Ctrl+滚轮，最大 " + Math.round(ZOOM_MAX * 100) + "%）");
+	plus.addEventListener("click", () => applyZoom(uiZoom + ZOOM_STEP));
+	let reset = mkBtn("⟲", "恢复默认 100%");
+	reset.addEventListener("click", () => applyZoom(1));
+
+	bar.appendChild(minus);
+	bar.appendChild(label);
+	bar.appendChild(plus);
+	bar.appendChild(reset);
+	body.appendChild(bar);
+	fixOpenHeightClipping(body);
+	return bar;
+}
+
+/**
+ * 平台 collapsible-section 展开稳态用 max-height: var(--open-height, auto) 裁剪内容，
+ * 展开过渡中会写入具体 px 值、transitionend 时清回 auto。若内容高度在过渡结束后
+ * 才变化（异步渲染完成 / 缩放），残留 px 会把后到内容裁掉看不见。
+ * 展开态下把残留的 px 值清回 auto 恢复不限高（折叠态 max-height:0 不动）。
+ */
+function fixOpenHeightClipping(body) {
+	try {
+		let section = body.closest("collapsible-section");
+		if (!section || !section.open) return;
+		let cur = section.style.getPropertyValue("--open-height");
+		if (cur && cur.trim().endsWith("px")) {
+			section.style.setProperty("--open-height", "auto");
+		}
+	}
+	catch (e) { /* 平台结构变化时静默跳过 */ }
+}
+
+
+/******************************************************************************/
 /******************************* 渲染辅助 **************************************/
 /******************************************************************************/
 
@@ -1450,8 +1590,7 @@ function isCurrentRender(inst, seq, item) {
 function buildTextBlock(doc, text) {
 	let div = doc.createElement("div");
 	div.textContent = text;
-	div.style =
-		"padding: 6px 4px; color: var(--fill-secondary, GrayText); font-size: 12px;";
+	div.style = "padding: 0.5em 0.33em; color: var(--fill-secondary, GrayText);";
 	return div;
 }
 
@@ -1459,7 +1598,7 @@ function buildGroupHeader(doc, title) {
 	let div = doc.createElement("div");
 	div.textContent = title;
 	div.style =
-		"padding: 8px 4px 4px; font-weight: 600; font-size: 12px; color: var(--fill-secondary, GrayText);";
+		"padding: 0.67em 0.33em 0.33em; font-weight: 600; color: var(--fill-secondary, GrayText);";
 	return div;
 }
 
@@ -1731,6 +1870,210 @@ async function runSelfTests() {
 	}
 	catch (e) {
 		klog("T7-probe", false, (e && e.stack) || String(e));
+	}
+
+	// T8: 面板缩放（钳制 / 持久化 / 工具条 DOM / 根字号联动）
+	try {
+		let win = Zotero.getMainWindow();
+		let doc = win && !win.closed ? win.document : null;
+		if (!doc) {
+			klog("T8-zoom", false, "主窗口不可用");
+		}
+		else {
+			let saved = uiZoom;
+			applyZoom(99);
+			let clampedMax = uiZoom === ZOOM_MAX;
+			applyZoom(-5);
+			let clampedMin = uiZoom === ZOOM_MIN;
+			let prefMid = null;
+			try { prefMid = Number(Zotero.Prefs.get(ZOOM_PREF)) / 100; } catch (e) { /* 无 */ }
+			applyZoom(1.3);
+			let host = doc.createElement("div");
+			mountZoomToolbar(doc, host);
+			let bar = host.querySelector("[data-annv-zoom-bar]");
+			let label = host.querySelector("[data-annv-zoom-label]");
+			let fontSize = host.style.fontSize;
+			// CSSOM 会把 15.60 归一成 15.6，期望值按同样方式序列化
+			let expectFont = parseFloat((12 * 1.3).toFixed(2)) + "px";
+			applyZoom(saved);
+			let restored = uiZoom === saved;
+			klog("T8-zoom",
+				clampedMax && clampedMin && prefMid === ZOOM_MIN
+				&& !!bar && !!label && label.textContent === "130%"
+				&& fontSize === expectFont && restored,
+				"钳制Max=" + clampedMax + "，钳制Min=" + clampedMin
+				+ "，pref=" + prefMid
+				+ "，工具条=" + !!bar + "，标签=" + (label && label.textContent)
+				+ "，根字号=" + fontSize + "/" + expectFont
+				+ "，还原=" + restored);
+		}
+	}
+	catch (e) {
+		klog("T8-zoom", false, (e && e.stack) || String(e));
+	}
+
+	// T9: 真实面板渲染（选中带批注的文献 → 等区块挂载 → 活 DOM 断言缩放与裁剪兜底）
+	try {
+		let win = Zotero.getMainWindow();
+		let zp = win && win.ZoteroPane ? win.ZoteroPane : null;
+		let att = Zotero.Items.get(3545);
+		let parent = att && att.parentItemID ? Zotero.Items.get(att.parentItemID) : null;
+		if (!zp || !parent) {
+			klog("T9-realpanel", false, "前置缺失：zp=" + !!zp + "，parent=" + (parent && parent.id));
+		}
+		else {
+			// 归一化缩放：pref 粘滞会让后续 sync 渲染盖章出非 12px 的根字号，font0 断言必挂；
+			// 顺带经 applyZoomToBodies 清掉所有已挂载区块的 --open-height 残留 px
+			applyZoom(1);
+			// 跨合集定位：collectionsView.selectItem 会在库不同时自动切文库、等 itemsView 加载
+			let picked = await zp.collectionsView.selectItem(parent.id);
+			// 自愈：启动恢复选区时条目可能本就是选中项，平台不会触发重渲染；而自定义区块
+			// 只在 itemDetails.render() → renderCustomSections() 里创建（注册后 updateID
+			// 已变化，需要再来一次 render 才生效）。renderItemPane 幂等，直接强制一次。
+			let ip = zp.itemPane;
+			let details = ip && ip._itemDetails ? ip._itemDetails : null;
+			let healed = null;
+			try {
+				if (ip && ip.getAttribute("collapsed") == "true") {
+					// 面板折叠时平台跳过全部渲染（itemDetails.render 的 collapsed 门控）
+					ip.setAttribute("collapsed", false);
+				}
+				if (details) {
+					details.skipRender = false;
+					details._pendingRender = false;
+				}
+				healed = await ip.renderItemPane(parent);
+			}
+			catch (e) {
+				klog("T9-diag", true, "renderItemPane 异常（继续轮询）：" + ((e && e.message) || String(e)));
+			}
+			// 等外层区块元素挂载并完成 init（15s 超时兜底）；优先走库面板 itemDetails，
+			// 避免命中其他标签页（如阅读器条目面板）里的同名区块。
+			// 关键：平台会把 paneID 命名空间化为 CSS.escape(pluginID + "-" + paneID)
+			// （pluginAPIBase._namespacedMainKey），dataset.pane 存的是这个键，
+			// 用裸 paneID 匹配永远落空
+			let nsPane;
+			try {
+				nsPane = win.CSS.escape(PLUGIN_ID + "-" + ANNOTATIONS_PANE_ID);
+			}
+			catch (e) {
+				// 兜底：等价于 CSS.escape 对 @/. 的变换（两者均非十六进制数字，无需尾随空格）
+				nsPane = PLUGIN_ID.replace(/[.@]/g, "\\$&") + "-" + ANNOTATIONS_PANE_ID;
+			}
+			let outer = null;
+			let body = null;
+			let deadline = Date.now() + 15000;
+			while (Date.now() < deadline && !body) {
+				try {
+					if (details && details.initialized) {
+						outer = details.getCustomPanes()
+							.find(e => e.dataset.pane === nsPane) || null;
+					}
+				}
+				catch (e) { /* _paneParent 未就绪时忽略 */ }
+				if (!outer) {
+					outer = Array.from(win.document.querySelectorAll("item-pane-custom-section"))
+						.find(e => e.dataset.pane === nsPane) || null;
+				}
+				if (outer) body = outer.querySelector('collapsible-section [data-type="body"]');
+				if (!body) await Zotero.Promise.delay(300);
+			}
+			if (!body) {
+				// 诊断：区块没建出来，dump 平台内部状态（klog 单行截 400 字符，故分多行短消息）
+				let allCustoms = Array.from(win.document.querySelectorAll("item-pane-custom-section"));
+				let optDesc = "";
+				try {
+					let opts = Zotero.ItemPaneManager.customSectionData.options;
+					optDesc = "注册数=" + opts.length + "，paneID=["
+						+ opts.map(o => o.paneID).join("，") + "]";
+				}
+				catch (e) {
+					optDesc = "customSectionData 异常：" + ((e && e.message) || e);
+				}
+				klog("T9-diag", true,
+					"renderItemPane=" + healed + "，details=" + (details
+						? "init=" + !!details.initialized + "/item=" + (details.item && details.item.id)
+							+ "/skip=" + details.skipRender
+						: "缺失") + "，" + optDesc);
+				klog("T9-diag2", true,
+					"nsPane=" + nsPane + "，DOM 区块 " + allCustoms.length + " 个["
+					+ allCustoms.map(e => (e.dataset.pane || "无")
+						+ "/init=" + !!e.initialized + "/hidden=" + e.hidden
+						+ "/conn=" + e.isConnected).join("；") + "]"
+					+ "，instances=" + sectionInstances.size);
+				klog("T9-realpanel", false,
+					"15s 内注释区块未挂载（selectItem=" + picked + "）");
+			}
+			else {
+				let sec = body.closest("collapsible-section");
+				// outer 的 skipRender/hidden 会让基类 _forceRenderAll 只置 pending 早退，
+				// 记录并清除（正常应为 false，记录仅作诊断）
+				let outerFlags = "hidden=" + outer.hidden + "/skip=" + outer.skipRender;
+				if (outer.skipRender) outer.skipRender = false;
+				if (outer.hidden) outer.hidden = false;
+				if (!sec.open) sec.open = true; // 展开态才断言 --open-height 裁剪兜底
+				// 强制渲染：平台 async 渲染有视口门控（itemDetails.render 里 isPaneVisible
+				// + IntersectionObserver），区块在面板底部视口之外时 asyncRender 被跳过、
+				// body 停在「加载中…」→ 行数=0。基类 _forceRenderAll 先清渲染缓存再直接跑
+				// render()+asyncRender()，绕过视口门控；custom section 未挂基类 toggle
+				// 监听，展开动作本身不触发渲染。
+				let forced = false;
+				let timedOut = false;
+				try {
+					await Promise.race([
+						outer._forceRenderAll().then(() => { if (!timedOut) forced = true; }),
+						Zotero.Promise.delay(20000).then(() => { timedOut = true; })
+					]);
+				}
+				catch (e) {
+					klog("T9-diag", true, "_forceRenderAll 异常：" + ((e && e.message) || String(e)));
+				}
+				// 等 beginRender 异步填充行（真实渲染内容落地），10s 超时兜底
+				let rows = 0;
+				let rowDeadline = Date.now() + 10000;
+				while (Date.now() < rowDeadline) {
+					rows = body.querySelectorAll("[data-annv-row]").length;
+					if (rows > 0) break;
+					await Zotero.Promise.delay(300);
+				}
+				await Zotero.Promise.delay(800); // 留给缩放工具条挂载与 --open-height 稳态
+				let bar = body.querySelector("[data-annv-zoom-bar]");
+				let font0 = parseFloat(body.style.fontSize);
+				let oh0 = sec.style.getPropertyValue("--open-height");
+				applyZoom(1.5);
+				await Zotero.Promise.delay(300);
+				let font1 = parseFloat(body.style.fontSize);
+				// 活元素引用：applyZoom(1) 还原会经 applyZoomToBodies 实时改写 label 文本，
+				// 断言与日志都必须在还原前捕获字符串值
+				let label = body.querySelector("[data-annv-zoom-label]");
+				let labelText = label ? label.textContent : null;
+				let oh1 = sec.style.getPropertyValue("--open-height");
+				// 残留 px 会把放大后的内容裁掉：展开稳态必须是 auto 或空
+				let noClip0 = !(oh0 && oh0.trim().endsWith("px"));
+				let noClip1 = !(oh1 && oh1.trim().endsWith("px"));
+				applyZoom(1);
+				let pass = rows > 0 && !!bar && Math.abs(font0 - 12) < 0.01 && Math.abs(font1 - 18) < 0.01
+					&& labelText === "150%" && noClip0 && noClip1;
+				klog("T9-realpanel", pass,
+					"行数=" + rows + "，工具条=" + !!bar + "，字号=" + font0 + "→" + font1
+					+ "，标签=" + labelText
+					+ "，open-height=[" + oh0 + "]→[" + oh1 + "]"
+					+ "，无裁剪=" + noClip0 + "/" + noClip1
+					+ "，强制渲染=" + forced + "，outer=" + outerFlags);
+				if (!pass) {
+					// 失败诊断：bodyText 区分「加载中…」（async 未跑）、「该文献没有注释」
+					// （收集为 0）、空（sync 未跑）；pending 标志区分 _forceRenderAll 早退
+					klog("T9-diag3", true,
+						"bodyText=[" + String(body.textContent || "").replace(/\s+/g, " ").trim().slice(0, 60) + "]"
+						+ "，pending sync=" + outer._syncRenderPending + "/async=" + outer._asyncRenderPending
+						+ "，initialized=" + !!outer.initialized
+						+ "，item=" + (outer.item && outer.item.id));
+				}
+			}
+		}
+	}
+	catch (e) {
+		klog("T9-realpanel", false, (e && e.stack) || String(e));
 	}
 
 	klog("done", true, "自测结束");
