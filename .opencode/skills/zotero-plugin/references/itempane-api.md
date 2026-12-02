@@ -54,7 +54,9 @@
 
 1. 区块元素首次挂载 / 首次进入视口；
 2. **`[tabID, item.id]` 渲染依赖变化**：切标签页或切条目（itemPaneSectionElementBase.mjs L125-126 `_renderDependencies = [this._tabID, this._item?.id]`；L133+ `_isAlreadyRendered` 依赖相同则跳过）；
-3. 区块从折叠展开（toggle → `_forceRenderAll`，L118-122）；
+3. 区块从折叠展开（toggle → `_forceRenderAll`，L118-122）。**仅内建区块成立**：自定义区块的
+   `init()` 不调基类 `initCollapsibleSection()`，这条链没接线——`sec.open = true` 只改折叠状态
+   不触发渲染，强制渲染要用 `_forceRenderAll`（见 §9.3/§9.4）；
 4. 插件调用 `onInit` 拿到的 `refresh()`（itemPaneCustomSection.js L226 → `_handleRefresh`）；
 5. 元素被移除重建（disconnectedCallback 会重置渲染标记，L102-109）。
 
@@ -155,3 +157,92 @@ pdf.js 的 `pdf.mjs` 顶层有内建原型 polyfill（`getOrInsertComputed` 等�
 **超时保护**：worker 调用必须带超时——reject 后 `worker.terminate()` + 重建单例 + 结果缓存 null（平铺到文件变化/重启）；bootstrap 作用域没有 `Zotero.setTimeout`，用 `Zotero.Promise.delay` 做 race。
 
 **验证方法**：先 mock 单测（Chrome headless eval worker 源片段 + 构造 `getTextContent` 假 doc，覆盖编号/无编号/关键词缺失/纯正文/轴刻度五场景）再真机 klog 自测；mock 测不到**组竞争**——刻度组曾以「最大组」身份挤掉真 h2 组，靠真机 `probe.extracted.preview` 才暴露。
+
+## 9. 渲染管线深挖：视口门控、强制渲染与 DOM 定位（annotations-notes-viewer 1.1.12/1.1.13 实测）
+
+> 背景：真机 T9 里自定义区块挂载成功（工具条、区块头都在）但 body 停在「加载中…」、
+> `querySelectorAll` 行数恒为 0，四轮复现。读穿平台渲染源码后定位为视口门控，以下结论
+> 全部从源码 + 真机日志双向证实。
+
+### 9.1 dataset.pane 是命名空间化键（pluginAPIBase._namespacedMainKey）
+
+平台把 paneID 存成 `CSS.escape(pluginID + "-" + paneID)`（pluginAPIBase.mjs `_namespacedMainKey`），
+挂载后的区块元素 `dataset.pane` 是这个 namespaced 键。**在 DOM 里定位自己的区块**
+（`querySelectorAll('custom-section')` 后比较 `dataset.pane`、构造 `[data-pane="…"]` 选择器、
+把 paneID 传回平台 API 如 `isPaneVisible`）**必须用 namespaced 键，禁裸 paneID**——裸名永远匹配不上。
+
+```js
+let nsPane = win.CSS.escape(PLUGIN_ID + "-" + paneID);
+// 兜底（无 CSS.escape 场景）：等价于 CSS.escape 对 @/. 的变换（非十六进制数字无需尾随空格）
+let nsPane2 = PLUGIN_ID.replace(/[.@]/g, "\\$&") + "-" + paneID;
+```
+
+### 9.2 async 渲染有视口门控（「行数=0」根因）
+
+itemDetails.js `render()`（L217-318）逐 pane 渲染，两条通道门控完全不同：
+
+- **sync 渲染无门控**（L264：`!collapsed && !box.hidden && box.render`）——挂载即跑。这就是
+  onRender 里造的工具条/占位盒子能出现、body 却没内容的原因；
+- **async 渲染有视口门控**（L292-305）：每个 pane 先查 `isPaneVisible(box.dataset.pane)`（L299），
+  不可见直接 `continue`。`isPaneVisible`（L415-424）是**纯几何判断**——pane 的
+  `getBoundingClientRect()` 与容器 `_paneParent` 无纵向交集即 false。
+- 渲染期间 IntersectionObserver 被禁用（L244），整轮渲染结束才重开（L313）——
+  「等 observer 兜底再渲染」在渲染窗口内无效。
+
+推论：自定义区块排在条目面板底部、未被滚动进视口时，**onAsyncRender 永远不会被调用**，
+面板永远停在 sync 渲染的占位内容。这不是 bug、不是竞态，是平台设计——测试与「点开即需内容」
+的功能都必须主动强制渲染（§9.3）。
+
+### 9.3 `_forceRenderAll()` 是唯一可靠的程序化强制渲染入口
+
+itemPaneSectionElementBase.mjs L168-177：先 `_resetRenderedFlags()` 清渲染依赖缓存
+（`[tabID, item.id]`，绕过 `_isAlreadyRendered` 去重），然后只要 `hidden`/`skipRender` 为 false
+就直跑 `render()` + `await asyncRender()`，**无视口判断**。
+
+```js
+await Promise.race([
+  outer._forceRenderAll(),
+  Zotero.Promise.delay(20000)   // 任何关键 await 都要超时兜底
+]);
+// 之后轮询等 onAsyncRender 的内容真正落进 DOM（rows > 0），再断言
+```
+
+注意两个早退条件：`outer.hidden === true`（setEnabled(false) 的结果）或
+`outer.skipRender === true`（默认 false，L75）时只置 pending 标志就返回、不渲染——
+调用前按需清掉（正常注册流程两者都是 false，清前记录原值便于诊断）。
+
+### 9.4 自定义区块的「展开即渲染」是三个 no-op 叠加
+
+想让「展开区块」触发渲染的三条路全是死路（这正是 §3 第 3 条警告的展开）：
+
+1. `ItemPaneCustomSection.init()`（L87-130）**不调基类 `initCollapsibleSection()`**（L111），
+   基类 `_handleSectionToggle` → `_forceRenderAll`（L118-123）这条链从未接线；
+2. 平台没有给自定义区块挂 toggle → 强制渲染的监听（我们的 onToggle hook 只是通知，不是触发器）；
+3. `collapsibleSection` 的 `set open`（L43-58）在 `oldOpen === newOpen || this.empty` 时 no-op——
+   已展开状态下重复赋值什么都不发生。
+
+结论：对自定义区块，`sec.open = true` 只改折叠视觉状态；要内容就显式调 `_forceRenderAll`（§9.3）。
+
+### 9.5 `--open-height` 机制与 em 化缩放方案（可复用模式）
+
+- 平台 collapsible-section 用 CSS 变量 `--open-height` 记录展开态高度供折叠动画用。
+  内容**变高之后残留的 px 值会把新内容裁掉**；展开稳态应为 `auto` 或空。插件在每次应用缩放、
+  每次内容装配后跑一遍 `fixOpenHeightClipping`（把 px 改写为 auto）兜底。
+- 缩放不要碰平台的字号，**全内容 em 化**：区块内所有尺寸用 em，只改
+  `body.style.fontSize = 12 * uiZoom + "px"` 一处根字号，缩放即时生效且无需重渲染；
+  辅以工具条（A−/百分比/A+/⟲）+ Ctrl+滚轮，钳制 [0.6, 2.5] 按 0.1 取整。
+- **`Zotero.Prefs.set` 整数陷阱**：持久化存 `Math.round(uiZoom * 100)` 整数、读取 /100。
+  存小数本身可行，但真陷阱是**失败路径的 pref 粘滞**——某轮自测没跑归一化就退出，pref 残留
+  0.6，下轮启动 sync 渲染直接盖出 7.2px 根字号，font0 断言全军覆没。任何依赖 pref 的断言
+  先做一次归一化（applyZoom(1)）再测。
+- 每次内容装配后重挂缩放工具条——`replaceChildren` 会把它清掉。
+
+### 9.6 杂项实测坑
+
+- **跨合集定位**：`zp.collectionsView.selectItem(itemID)` 自动切文库、等 itemsView 加载完再选中，
+  是测试里把任意条目送进条目面板的标准入口（比手动点库树可靠）。
+- **klog 单行约 400 字符截断**：长诊断信息拆成多条 klog 分行输出，别拼一行。
+- **断言须在还原前捕获活引用**：`label.textContent` 这类是活元素引用——如果断言前跑过
+  「还原性操作」（如 applyZoom(1) 会实时改写所有 label 文本），断言求值时读到的已是还原后的值
+  （实测标签恒显示 100% 的伪影）。先 `let labelText = label.textContent` 捕获字符串，
+  pass 条件与日志都用捕获值。

@@ -105,9 +105,10 @@ Remove-Item "<profile>\addonStartup.json.lz4" -Force -ErrorAction SilentlyContin
 Remove-Item "$ws\*-selftest.log", "$ws\*-out.log", "$ws\*-err.log" -Force -ErrorAction SilentlyContinue
 Set-Content "$ws\<插件>-selftest.flag" "run" -Encoding ascii
 
-# 5) stdout/stderr 重定向启动
+# 5) stdout/stderr 重定向启动（文件名带插件前缀，与第 4 步通配对齐，
+#    且被 .gitignore 的 annv-* 覆盖，不会误入 git）
 Start-Process "<Zotero 安装目录>\zotero.exe" -WorkingDirectory "<Zotero 安装目录>" `
-  -RedirectStandardOutput "$ws\out.log" -RedirectStandardError "$ws\err.log"
+  -RedirectStandardOutput "$ws\<插件>-out.log" -RedirectStandardError "$ws\<插件>-err.log"
 
 # 6) 等 65s → 读日志判读（乱码是控制台显示问题，文件本身 UTF-8）
 Start-Sleep -Seconds 65
