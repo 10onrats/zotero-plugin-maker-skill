@@ -153,3 +153,13 @@ user_pref("extensions.autoDisableScopes", 0);         // 手工拷进 extensions
 - **无 node 的语法检查**：Chrome headless 两层验——外层 bootstrap.js 用「XHR 读源码 → 动态插
   script → window.onerror」抓语法错；内嵌 worker 源码字符串运行时才解析，另用
   `new Function(workerSource)` 单独验（详见 references/itempane-api.md §7 末尾）。
+- **滚到底断言要循环到收敛**：单发 `scrollTop = scrollHeight` 后读回会「滚不到底」——平台
+  scrollToPane 会经 `--min-scroll-height`（itemPaneContainerBase 的 `_makeSpaceForPane`）在
+  容器尾部追加 `offsetTop + 容器高` 的空白且**只增不减**（棘轮），叠加布局稳定期内容还会继续
+  长高。正确做法：循环「设 scrollTop → 等 250ms → scrollTop 不再变化才收敛」，再判
+  `scrollHeight - clientHeight - scrollTop ≤ 2`。
+- **「显示不全」先测几何再改代码**：1.1.14/1.1.15 排查结论——内容滚不到 ≠ 裁剪；真正截断只有
+  一处（组标题 `nowrap + ellipsis`，长英文大纲标题被省略号吃掉），改成
+  `overflow-wrap: break-word; white-space: normal` 后三档缩放全零截断。诊断块套路：逐区块测
+  `--open-height`/max-height/scrollHeight vs clientHeight、深扫 overflow≠visible 的内部元素、
+  每档缩放静置 1.6s 看 scrollHeight 是否仍在漂。

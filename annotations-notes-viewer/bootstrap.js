@@ -971,7 +971,7 @@ function buildSectionHeader(doc, bucket, count, collapsed) {
 	let titleEl = doc.createElement("span");
 	titleEl.textContent = bucket.title;
 	titleEl.style =
-		"flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"
+		"flex: 1 1 auto; min-width: 0; overflow-wrap: break-word; white-space: normal;"
 		+ " font-weight: 600;"
 		+ (bucket.depth > 0 ? " padding-left: " + (bucket.depth * 0.83) + "em;" : "");
 	header.appendChild(titleEl);
@@ -2074,6 +2074,197 @@ async function runSelfTests() {
 	}
 	catch (e) {
 		klog("T9-realpanel", false, (e && e.stack) || String(e));
+	}
+
+	// T10: 自适应诊断（用户反馈：文献侧边栏放大后有内容显示不全）——
+	// 只测量不改行为：raw 首测（此前不经任何 applyZoom）+ 全区块高度约束 +
+	// 内部裁剪元素深扫 + 组标题省略统计 + 缩放扫描下的可视行数
+	try {
+		klog("T10-start", true, "自适应诊断开始（raw 首测）");
+		let win10 = Zotero.getMainWindow();
+		let zp10 = win10 && win10.ZoteroPane ? win10.ZoteroPane : null;
+		let target10 = Zotero.Items.get(259);
+		if (!zp10 || !target10 || !target10.isRegularItem()) {
+			klog("T10-target", false, "zp=" + !!zp10 + "，id259=" + (target10 && target10.id));
+		}
+		else {
+			klog("T10-target", true,
+				"id=259 标题=[" + String(target10.getField("title") || "").slice(0, 50) + "]");
+			let ip10 = zp10.itemPane;
+			let det10 = ip10 && ip10._itemDetails ? ip10._itemDetails : null;
+			try {
+				if (ip10 && ip10.getAttribute("collapsed") == "true") ip10.setAttribute("collapsed", false);
+				if (det10) { det10.skipRender = false; det10._pendingRender = false; }
+				if (ip10) await Promise.race([ip10.renderItemPane(target10), Zotero.Promise.delay(15000)]);
+			}
+			catch (e) {
+				klog("T10-diag", true, "renderItemPane 异常（继续）：" + ((e && e.message) || String(e)));
+			}
+			let sc = det10 && det10._paneParent ? det10._paneParent : null;
+			if (!sc) {
+				klog("T10-sc", false, "未取得 _paneParent");
+			}
+			else {
+				// ① 布局与窗口
+				let sw = win10.document.getElementById("zotero-layout-switcher");
+				let scr = sc.getBoundingClientRect();
+				klog("T10-geom", true,
+					"orient=" + (sw ? sw.getAttribute("orient") : "无")
+					+ "，win=" + win10.innerWidth + "x" + win10.innerHeight
+					+ "，滚动容器=" + Math.round(scr.width) + "x" + Math.round(scr.height)
+					+ "，scrollH=" + sc.scrollHeight + "，clientH=" + sc.clientHeight
+					+ "，需滚动=" + (sc.scrollHeight - sc.clientHeight) + "px");
+				// ② 每个折叠区块的展开高度约束（px 钉死即真裁剪）
+				let secs10 = Array.from(sc.querySelectorAll("collapsible-section"));
+				klog("T10-secN", true, "collapsible-section 共 " + secs10.length + " 个");
+				for (let i = 0; i < secs10.length; i++) {
+					let csx = secs10[i];
+					let host = csx.closest("[data-pane]") || csx.parentElement;
+					let oh = csx.style.getPropertyValue("--open-height");
+					let ohc = win10.getComputedStyle(csx).getPropertyValue("--open-height");
+					let parts = [];
+					for (let kid of Array.from(csx.children)) {
+						if (kid.classList && kid.classList.contains("head")) continue;
+						let kcs = win10.getComputedStyle(kid);
+						parts.push(kid.tagName + " mh=" + kcs.maxHeight
+							+ " sh/ch=" + kid.scrollHeight + "/" + kid.clientHeight);
+					}
+					klog("T10-sec" + i, true,
+						"[" + (host && host.dataset ? (host.dataset.pane || "?") : "?") + "]"
+						+ " open=" + !!csx.open
+						+ "，内联oh=[" + oh + "]，计算oh=[" + String(ohc || "").trim() + "]，"
+						+ parts.join("；"));
+				}
+				// ③ 面板头（平台 max-height:25% overflow-y:auto）
+				let hdr = win10.document.getElementById("zotero-item-pane-header");
+				if (hdr) {
+					klog("T10-header", true,
+						"头部 sh/ch=" + hdr.scrollHeight + "/" + hdr.clientHeight
+						+ "，裁剪=" + (hdr.scrollHeight > hdr.clientHeight + 2));
+				}
+				// ④ 自定义区块 body（注释 + 笔记）
+				let bodies10 = [];
+				try {
+					if (det10 && det10.initialized) {
+						bodies10 = det10.getCustomPanes()
+							.map(e => e.querySelector('collapsible-section [data-type="body"]'))
+							.filter(Boolean);
+					}
+				}
+				catch (e) { /* 走兜底 */ }
+				if (!bodies10.length) {
+					bodies10 = Array.from(win10.document.querySelectorAll("item-pane-custom-section"))
+						.map(e => e.querySelector('collapsible-section [data-type="body"]'))
+						.filter(Boolean);
+				}
+				klog("T10-bodies", true, "自定义 body=" + bodies10.length + " 个");
+				let annBody = bodies10.find(b => b.querySelector("[data-annv-row]")) || bodies10[0] || null;
+				// ⑤ 内部裁剪元素深扫（横轴=长串不换行，纵轴=限高）
+				let deepScan = (tag) => {
+					let found = 0;
+					for (let bd of bodies10) {
+						let all = bd.querySelectorAll("*");
+						for (let el of all) {
+							if (found >= 10) break;
+							let ecs = win10.getComputedStyle(el);
+							let cutX = el.scrollWidth > el.clientWidth + 2 && ecs.overflowX !== "visible";
+							let cutY = el.scrollHeight > el.clientHeight + 2 && ecs.overflowY !== "visible";
+							if (cutX || cutY) {
+								found++;
+								klog(tag + found, true,
+									el.tagName + (el.getAttribute("class") ? "." + el.getAttribute("class") : "")
+									+ " sw/cw=" + el.scrollWidth + "/" + el.clientWidth
+									+ " sh/ch=" + el.scrollHeight + "/" + el.clientHeight
+									+ " ov=" + ecs.overflowX + "/" + ecs.overflowY
+									+ " 文=[" + String(el.textContent || "")
+										.replace(/\s+/g, " ").trim().slice(0, 36) + "]");
+							}
+						}
+					}
+					if (!found) klog(tag + "none", true, "无内部裁剪元素");
+				};
+				// ⑥ 组标题省略统计（全插件唯一 nowrap 元素）
+				let scanTitles = (tag) => {
+					let titles = sc.querySelectorAll("[data-annv-section-header] span");
+					let cut = 0;
+					let sample = "";
+					for (let t of titles) {
+						if (t.scrollWidth > t.clientWidth + 2) {
+							cut++;
+							if (!sample) sample = "例=[" + t.textContent.slice(0, 30) + "] 超"
+								+ (t.scrollWidth - t.clientWidth) + "px";
+						}
+					}
+					klog(tag, true, "组标题=" + titles.length + "，被省略=" + cut + " " + sample);
+				};
+				// ⑦ 缩放扫描 v2：静置监测（含 ::before spacer 探针）+ 横向溢出 + 滚到底循环验证
+				for (let z of [1, 1.5, 2.5]) {
+					applyZoom(z);
+					let h0 = sc.scrollHeight;
+					await Zotero.Promise.delay(800);
+					let h1 = sc.scrollHeight;
+					await Zotero.Promise.delay(800);
+					let h2 = sc.scrollHeight;
+					let sp0 = win10.getComputedStyle(sc, "::before");
+					klog("T10-settle" + Math.round(z * 100), true,
+						"scrollH=" + h0 + "→" + h1 + "→" + h2
+						+ (h1 === h2 ? "（稳定）" : "（仍在增长！）")
+						+ "，before高度=" + sp0.height
+						+ "，minScrollVar=[" + String(win10.getComputedStyle(sc)
+							.getPropertyValue("--min-scroll-height") || "").trim() + "]");
+					let rows10 = annBody ? annBody.querySelectorAll("[data-annv-row]") : [];
+					let titles = sc.querySelectorAll("[data-annv-section-header] span");
+					let cut = 0;
+					let cutMax = 0;
+					for (let t of titles) {
+						let d = t.scrollWidth - t.clientWidth;
+						if (d > 2) {
+							cut++;
+							if (d > cutMax) cutMax = d;
+						}
+					}
+					let hov = 0;
+					for (let bd of bodies10) {
+						for (let el of bd.querySelectorAll("*")) {
+							let ecs = win10.getComputedStyle(el);
+							if (el.scrollWidth > el.clientWidth + 2
+								&& ecs.overflowX === "visible") hov++;
+						}
+					}
+					klog("T10-zoom" + Math.round(z * 100), true,
+						"行=" + rows10.length
+						+ "，容器sw/cw=" + sc.scrollWidth + "/" + sc.clientWidth
+						+ "，长词溢出=" + hov
+						+ "，标题截断=" + cut + "（最大超" + cutMax + "px）");
+					let lastTop = -1;
+					for (let it = 0; it < 8; it++) {
+						sc.scrollTop = sc.scrollHeight;
+						await Zotero.Promise.delay(250);
+						if (Math.abs(sc.scrollTop - lastTop) < 2) break;
+						lastTop = sc.scrollTop;
+					}
+					let scrNow = sc.getBoundingClientRect();
+					let gap = Math.round(sc.scrollHeight - sc.clientHeight - sc.scrollTop);
+					let lastRow = rows10.length ? rows10[rows10.length - 1] : null;
+					klog("T10-scroll" + Math.round(z * 100), true,
+						"scrollTop=" + Math.round(sc.scrollTop)
+						+ "，距底=" + gap + "px，到底=" + (gap <= 2)
+						+ "，末行底=" + (lastRow
+							? Math.round(lastRow.getBoundingClientRect().bottom) : 0)
+						+ "/" + Math.round(scrNow.bottom)
+						+ "，末行可见=" + (lastRow
+							? lastRow.getBoundingClientRect().bottom <= scrNow.bottom + 2 : false));
+					sc.scrollTop = 0;
+					await Zotero.Promise.delay(150);
+				}
+				deepScan("T10-clip");
+				scanTitles("T10-titles");
+				applyZoom(1);
+			}
+		}
+	}
+	catch (e) {
+		klog("T10-adapt", false, (e && e.stack) || String(e));
 	}
 
 	klog("done", true, "自测结束");
