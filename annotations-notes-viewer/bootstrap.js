@@ -102,6 +102,15 @@ async function startup(data, reason) {
 	registerNotifier();
 	setupSelfTest();
 
+	// 主窗口就绪后注入条目面板防撑爆样式（其余文档由渲染回调按 doc 幂等补注）
+	Zotero.uiReadyPromise.then(() => {
+		try {
+			let win = Zotero.getMainWindow();
+			if (win) ensurePaneWrapCSS(win.document);
+		}
+		catch (e) { /* 忽略 */ }
+	}).catch(() => {});
+
 	Zotero.debug("annotations-notes-viewer: 插件已启动");
 }
 
@@ -1491,12 +1500,40 @@ function applyZoom(value) {
 	applyZoomToBodies();
 }
 
+/******************************************************************************/
+/************************* 条目面板防撑爆样式 **********************************/
+/******************************************************************************/
+
+/**
+ * 条目面板防撑爆样式表：长文本/大图/表格的 min-content（不可折行最小宽度）
+ * 会把 flex 链（pane → .zotero-view-item）撑到超窗，视觉即「不折行」（实测
+ * 100% 缩放下 357px 面板被内容撑到 694px）。两条规则分层兜底：
+ * - overflow-wrap: anywhere —— 文本参与固有宽度计算时允许断行（break-word
+ *   不参与 min-content 计算，只有 anywhere 有效），设在根上经继承覆盖全部内容；
+ * - min-width: 0 —— 允许 flex 链收缩，大图/表格撑不出面板（改横向滚动）。
+ * 按文档幂等注入：主窗口在 startup 注入，其余文档（阅读器侧栏等）随渲染回调补注。
+ */
+function ensurePaneWrapCSS(doc) {
+	try {
+		if (!doc || !doc.getElementById || doc.getElementById("annv-pane-wrap-css")) return;
+		let style = doc.createElementNS("http://www.w3.org/1999/xhtml", "style");
+		style.id = "annv-pane-wrap-css";
+		style.textContent =
+			".zotero-view-item { min-width: 0 !important; overflow-wrap: anywhere; }";
+		(doc.head || doc.documentElement).appendChild(style);
+	}
+	catch (e) {
+		// 注入失败不影响渲染主流程
+	}
+}
+
 /**
  * 缩放工具条：A− / 百分比 / A+ / 重置，另支持在面板上 Ctrl+滚轮缩放。
  * 每次内容装配后挂一次（replaceChildren 会把它清掉），置于内容顶部；
  * 同时在 body 根元素应用当前缩放（em 排版即时生效，无需重渲染）。
  */
 function mountZoomToolbar(doc, body) {
+	ensurePaneWrapCSS(doc);
 	body.style.fontSize = zoomRootFontSize();
 
 	// Ctrl+滚轮缩放：body 元素跨渲染复用，只绑一次
